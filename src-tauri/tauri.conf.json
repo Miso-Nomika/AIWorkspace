@@ -2,7 +2,7 @@
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "AIWorkspace",
   "mainBinaryName": "AIWorkspace",
-  "version": "0.22.1",
+  "version": "0.22.3",
   "identifier": "com.aiworkspace.desktop",
   "build": {
     "frontendDist": "../out",
