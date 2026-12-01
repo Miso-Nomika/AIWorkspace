@@ -249,7 +249,9 @@ function PdfPage({
     let task: { cancel: () => void; promise: Promise<unknown> } | null = null;
     // 새 그림은 보이지 않는 캔버스에 먼저 그린 뒤 한 번에 바꿔 넣는다 — 그리는 동안 화면의 캔버스를 비우지 않아 깜빡이지 않는다
     const buffer = document.createElement("canvas");
-    void doc.getPage(pageNumber).then(async (page) => {
+    // 문서가 이미 닫혔거나 바뀐 경우(확대·축소 중 bytes 교체)에는 getPage가 바로 던지거나 거부된다 — 조용히 건너뛴다
+    const run = async () => {
+      const page = await doc.getPage(pageNumber);
       if (cancelled) return;
       const base = page.getViewport({ scale: 1 });
       const cssScale = renderWidth / base.width;
@@ -283,13 +285,20 @@ function PdfPage({
         return; // 취소된 경우
       }
       if (!cancelled) setLayerVersion((v) => v + 1);
+    };
+    run().catch(() => {
+      // 닫힌 문서·취소된 그리기: 무시
     });
     return () => {
       cancelled = true;
-      task?.cancel();
+      try {
+        task?.cancel();
+        layerRef.current?.cancel();
+      } catch {
+        // 이미 닫힌 문서
+      }
       buffer.width = 0;
       buffer.height = 0;
-      layerRef.current?.cancel();
       layerRef.current = null;
     };
   }, [near, doc, pageNumber, renderWidth]);

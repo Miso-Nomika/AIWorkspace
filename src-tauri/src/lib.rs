@@ -4,12 +4,15 @@ mod cleanup;
 mod data;
 mod home;
 mod home_fetch;
+mod instructions;
+mod memo;
 mod memory;
 mod music;
 mod options;
 mod remote;
 mod session;
 mod sheet;
+mod skills;
 mod terminal;
 mod tray;
 mod watch;
@@ -89,6 +92,7 @@ pub fn run() {
     .invoke_handler(tauri::generate_handler![
       install_kind,
       set_autostart,
+      data::is_test_run_cmd,
       data::data_load_all,
       data::data_save,
       data::data_remove,
@@ -120,6 +124,10 @@ pub fn run() {
       workspace::list_project_files,
       workspace::read_project_file,
       workspace::read_project_file_bytes,
+      instructions::instructions_list,
+      skills::skills_read,
+      skills::skills_sync,
+      skills::skills_install_url,
       sheet::read_project_sheet,
       home::home_fetch_cpi,
       home::home_fetch_effr,
@@ -131,6 +139,9 @@ pub fn run() {
       terminal::terminal_restart,
       workspace::git_status,
       workspace::ensure_project_docs,
+      memo::memo_read,
+      memo::memo_write,
+      memo::memo_delete,
       workspace::git_diff,
       workspace::git_commit,
       workspace::git_push,
@@ -142,6 +153,7 @@ pub fn run() {
       agent::agent_run,
       agent::agent_cancel,
       agent::agent_respond,
+      agent::agent_send,
       agent::memory_analyze,
       agent::claude_plan,
       agent::claude_usage_probe,
@@ -154,7 +166,6 @@ pub fn run() {
       memory::home_sync_pull,
       memory::home_sync_push,
       memory::memory_export,
-      memory::project_memory_add,
       music::music_tool_status,
       music::music_tool_install,
       music::music_tool_update,

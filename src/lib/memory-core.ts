@@ -1,64 +1,12 @@
-// 공통 메모리의 "분류별 핵심 항목" (순수 함수, 외부 의존 없음 — node로 직접 테스트 가능).
-// 취향·코딩·대화·피드백 분류마다 항목을 하나(id: core-<분류>)만 두고, 불릿 목록으로 모은다.
-// 자동 학습은 새 항목을 만들지 않고 그 분류의 핵심 항목에 한 줄씩 덧붙인다 → 에이전트 지침이 더 커지지 않는다.
-
-import { dedupeKey, tombstone } from "./memory-merge.ts";
-import type { Memory, MemoryCategory } from "./types";
-
-export const CATEGORIES: MemoryCategory[] = ["preference", "communication", "feedback"];
-
-export const CATEGORY_LABELS: Record<MemoryCategory, string> = {
-  preference: "개인 취향",
-  communication: "대화 방식",
-  feedback: "피드백",
-};
-
-/** 분류 하나(개인 취향·대화 방식·피드백)의 글자 수가 이 값을 넘으면 압축을 권한다 — 한 분류라도 넘으면 권한다 */
-export const CATEGORY_BUDGET_CHARS = 2000;
+// 공통 메모리 글(줄 목록)에 학습 변경을 적용하는 순수 함수 (외부 의존 없음 — node로 직접 테스트 가능).
+// 메모리는 분류 없는 "- 문장" 줄 목록이고, AI가 add·replace·remove 태그로 전담해 관리한다.
 
 export interface LearnedItem {
-  category: MemoryCategory;
-  title: string;
+  op: "add" | "replace" | "remove";
+  /** replace일 때 바꿀 옛 줄 */
+  from?: string;
+  /** add·replace: 새 문장, remove: 지울 줄 */
   content: string;
-}
-
-export const coreId = (category: MemoryCategory) => `core-${category}`;
-
-export function isCore(m: Memory): boolean {
-  return m.id === coreId(m.category);
-}
-
-/** 압축 전의 개별 항목 (핵심 항목이 아닌 활성 항목) */
-export function legacyItems(list: Memory[]): Memory[] {
-  return list.filter((m) => !m.deletedAt && !isCore(m));
-}
-
-/** 삭제되지 않은 모든 항목(분류별 핵심 항목 + 압축 전 항목)의 글자 수 합계 */
-export function totalChars(list: Memory[]): number {
-  return list.filter((m) => !m.deletedAt).reduce((sum, m) => sum + m.content.length, 0);
-}
-
-/** 한 분류의 글자 수 (삭제되지 않은 항목의 내용 합계) */
-export function categoryChars(list: Memory[], category: MemoryCategory): number {
-  return list.filter((m) => !m.deletedAt && m.category === category).reduce((sum, m) => sum + m.content.length, 0);
-}
-
-/** 한도(분류당 CATEGORY_BUDGET_CHARS)를 넘은 분류 */
-export function overBudgetCategories(list: Memory[]): MemoryCategory[] {
-  return CATEGORIES.filter((c) => categoryChars(list, c) > CATEGORY_BUDGET_CHARS);
-}
-
-/** 한 분류라도 한도를 넘었는지 */
-export function overBudget(list: Memory[]): boolean {
-  return overBudgetCategories(list).length > 0;
-}
-
-/** 압축이 필요한 분류: 압축 전 항목이 남아 있는 분류, 그리고 한 분류라도 한도를 넘었으면 내용이 있는 모든 분류
- *  (사용자 반응을 보고 강화·회피를 다시 정리하는 압축이라 한도를 넘지 않은 분류도 함께 다듬는다) */
-export function categoriesToCompact(list: Memory[]): MemoryCategory[] {
-  const legacy = new Set(legacyItems(list).map((m) => m.category));
-  const over = overBudget(list);
-  return CATEGORIES.filter((c) => legacy.has(c) || (over && list.some((m) => !m.deletedAt && m.category === c)));
 }
 
 /** 한 줄짜리 불릿 ("- 내용") */
@@ -66,14 +14,13 @@ export function bullet(text: string): string {
   return `- ${text.trim().replace(/\s*\n\s*/g, " ")}`;
 }
 
-/** 핵심 항목을 만들거나 바꾼다. 내용이 비면 삭제 기록으로 바꾼다 (다른 PC에도 전파). */
-export function upsertCore(list: Memory[], category: MemoryCategory, content: string, deviceId: string, now: string, source: Memory["source"]): Memory[] {
-  const id = coreId(category);
-  const text = content.trim();
-  const existing = list.find((m) => m.id === id);
-  if (!text) return existing && !existing.deletedAt ? list.map((m) => (m.id === id ? { ...tombstone(m, now), updatedBy: deviceId } : m)) : list;
-  const entry: Memory = { id, category, title: CATEGORY_LABELS[category], content: text, updatedAt: now, updatedBy: deviceId, source };
-  return existing ? list.map((m) => (m.id === id ? entry : m)) : [entry, ...list];
+/** 줄 비교용: 앞의 "- "와 공백 차이를 무시한다 */
+export function lineKey(line: string): string {
+  return line.normalize("NFC").trim().replace(/^[-*•]\s*/, "").replace(/\s+/g, " ").trim();
+}
+
+export function memoryLines(text: string): string[] {
+  return text.split("\n").filter((line) => line.trim());
 }
 
 // 비밀번호·키·토큰처럼 보이는 내용. 학습 결과는 Drive·프로젝트 파일(git)에 남으므로 저장 전에 거른다.
@@ -99,35 +46,52 @@ export function looksSensitive(text: string): boolean {
 }
 
 /**
- * 학습한 항목을 분류별 핵심 항목에 한 줄씩 덧붙인다. 이미 들어 있는 내용은 건너뛴다.
- * 비밀번호·키·토큰처럼 보이는 항목은 저장하지 않는다.
- * (핵심 항목이 삭제 기록 상태였으면 새로 만든다 — 더 늦은 수정이라 모든 PC에서 이 쪽이 이긴다)
+ * 학습 변경을 글에 적용한다.
+ * - add: 글 끝에 한 줄 추가 (같은 줄이 있으면 무시)
+ * - replace: from 줄을 새 문장으로 바꾼다 (from이 없으면 add처럼 추가)
+ * - remove: 일치하는 줄을 지운다 (공백·앞의 "- " 무시)
+ * 비밀번호·키·토큰처럼 보이는 add·replace는 저장하지 않는다. changed: 실제로 바뀐 항목 수.
  */
-export function mergeLearnedIntoCore(list: Memory[], items: LearnedItem[], deviceId: string, now: string): { list: Memory[]; changed: number } {
-  let next = list;
+export function applyLearned(text: string, items: LearnedItem[]): { text: string; changed: number } {
+  let lines = memoryLines(text);
   let changed = 0;
   for (const item of items) {
-    if (looksSensitive(`${item.title} ${item.content}`)) continue;
-    const existing = next.find((m) => m.id === coreId(item.category));
-    const body = existing && !existing.deletedAt ? existing.content : "";
-    if (dedupeKey(item.content) === "" || dedupeKey(body).includes(dedupeKey(item.content))) continue;
-    next = upsertCore(next, item.category, body ? `${body}\n${bullet(item.content)}` : bullet(item.content), deviceId, now, "learned");
+    const key = lineKey(item.content);
+    if (!key) continue;
+    if (item.op === "remove") {
+      const kept = lines.filter((line) => lineKey(line) !== key);
+      if (kept.length !== lines.length) {
+        lines = kept;
+        changed++;
+      }
+      continue;
+    }
+    if (looksSensitive(item.content)) continue;
+    const exists = lines.findIndex((line) => lineKey(line) === key);
+    const fromKey = item.op === "replace" && item.from ? lineKey(item.from) : "";
+    const at = fromKey ? lines.findIndex((line) => lineKey(line) === fromKey) : -1;
+    if (at >= 0) {
+      if (exists >= 0 && exists !== at) lines = lines.filter((_, i) => i !== at);
+      else if (exists === at) continue;
+      else lines = lines.map((line, i) => (i === at ? bullet(item.content) : line));
+      changed++;
+      continue;
+    }
+    if (exists >= 0) continue;
+    lines = [...lines, bullet(item.content)];
     changed++;
   }
-  return { list: next, changed };
+  return { text: lines.join("\n"), changed };
 }
 
-/**
- * 압축 결과 적용: 초안이 있는 분류마다 핵심 항목을 초안으로 바꾸고, 그 분류의 압축 전 항목은 삭제 기록으로 바꾼다.
- * 초안이 없는 분류는 그대로 둔다.
- */
-export function applyCompaction(list: Memory[], drafts: Partial<Record<MemoryCategory, string>>, deviceId: string, now: string): Memory[] {
-  let next = list;
-  for (const category of CATEGORIES) {
-    const draft = drafts[category]?.trim();
-    if (!draft) continue;
-    next = next.map((m) => (!m.deletedAt && !isCore(m) && m.category === category ? { ...tombstone(m, now), updatedBy: deviceId } : m));
-    next = upsertCore(next, category, draft, deviceId, now, "manual");
-  }
-  return next;
+/** 메모리 본문: 공통 글 + 프로젝트 이름별 묶음 */
+export interface MemoryBody {
+  text: string;
+  projects: Record<string, string>;
+}
+
+/** 학습 변경을 공통 글에 적용한다. projects는 옛 묶음이라 그대로 둔다 (더 이상 쓰지 않는다) */
+export function applyLearnedMemory(memory: MemoryBody, items: LearnedItem[]): MemoryBody & { changed: number } {
+  const out = applyLearned(memory.text, items);
+  return { text: out.text, projects: memory.projects, changed: out.changed };
 }

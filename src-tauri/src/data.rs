@@ -14,6 +14,12 @@ pub fn is_test_run() -> bool {
     std::env::var_os("AIWORKSPACE_DATA_DIR").is_some_and(|v| !v.is_empty())
 }
 
+/// 프런트엔드가 점검용 실행인지 알 수 있게 한다 (점검 중에는 Claude를 부르는 백그라운드 작업을 건너뛴다)
+#[tauri::command]
+pub fn is_test_run_cmd() -> bool {
+    is_test_run()
+}
+
 /// 외부 서버(GitHub·금리·날씨 같은 API) 호출을 막아야 하는지: 점검용 실행에서는 막는다. 다만 그 호출 자체를 확인하려는 점검은
 /// 환경 변수 AIWS_ALLOW_EXTERNAL=1로 풀 수 있다 (점검 도우미의 allowExternal 옵션). 터미널·폴더 열기 같은 외부 요청이 아닌 동작은 막지 않는다
 pub fn external_blocked() -> bool {

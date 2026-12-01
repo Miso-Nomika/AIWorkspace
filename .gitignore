@@ -19,6 +19,7 @@
 
 # production
 /build
+/release/
 
 # misc
 .DS_Store
@@ -29,6 +30,7 @@ npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
 .pnpm-debug.log*
+*.log
 
 # env files (can opt-in for committing if needed)
 .env*
@@ -51,15 +53,17 @@ next-env.d.ts
 /scripts/*-check.mjs
 /scripts/lib/
 /scripts/clean-build.mjs
-/scripts/click-native-confirm.ps1
+# WSL 리눅스 점검 실행기 (개발 PC 경로가 들어 있음)
+/scripts/linux-run.sh
 # 코드 검사 설정 (npx eslint .)
 /eslint.config.mjs
 # Rust 단위 테스트 본문 (src-tauri/src/*.rs에는 `#[cfg(test)] #[path] mod tests;` 한 줄만 남아 있고, 일반 빌드에서는 컴파일되지 않는다)
 /src-tauri/src/tests/
+# 점검 캡처 임시 폴더
+/.tmp-shots/
 
 # 작업 문서: 이 PC에만 두고 저장소에는 올리지 않는다 (앱 작업 중 자동으로 만들고 고친다)
-/TODO.md
-/기능명세서.md
+/작업현황.md
 # 에이전트 지침 파일과 앱이 작업 중 만드는 부산물: 이 프로젝트를 쓰며 생기는 것은 배포하지 않는다
 /CLAUDE.md
 /AGENTS.md

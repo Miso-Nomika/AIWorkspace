@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { Brain, FolderKanban, House, LayoutDashboard, MessagesSquare, Music, Settings } from "lucide-react";
+import { FolderKanban, House, LayoutDashboard, MessagesSquare, Music, Settings } from "lucide-react";
 import { useLastProject } from "@/lib/active-project";
 import { isProjectPath, routes } from "@/lib/routes";
 import { useProjects } from "@/lib/store";
@@ -12,7 +12,6 @@ const NAV = [
   { href: routes.home, label: "프로젝트", icon: FolderKanban },
   { href: routes.chat, label: "채팅", icon: MessagesSquare },
   { href: routes.music, label: "음악", icon: Music },
-  { href: routes.memory, label: "메모리", icon: Brain },
   { href: routes.dashboard, label: "대시보드", icon: LayoutDashboard },
   { href: routes.options, label: "옵션", icon: Settings },
 ];

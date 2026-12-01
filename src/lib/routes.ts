@@ -12,7 +12,6 @@ export const routes = {
   myHome: "/home/",
   chat: "/chat/",
   music: "/music/",
-  memory: "/memory/",
   dashboard: "/dashboard/",
   options: "/options/",
   project: (id: string) => `/project/?id=${encodeURIComponent(id)}`,

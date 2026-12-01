@@ -18,8 +18,6 @@ export interface ChatModelChoice {
   contextWindow: number;
 }
 
-export const PROVIDER_LABELS: Record<ChatProvider, string> = { claude: "Claude", codex: "ChatGPT" };
-
 /** 맥락 사용량이 창의 이 비율을 넘으면 새 세션으로 이어 가기를 권한다 */
 export const CONTEXT_WARN_RATIO = 0.7;
 const DEFAULT_CONTEXT_WINDOW = 200_000;

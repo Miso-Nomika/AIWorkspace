@@ -3,10 +3,16 @@
 //   system(init: session_id / permission_denied) · assistant(text, tool_use) · user(tool_result)
 //   control_request(can_use_tool: 권한·질문 요청) · result
 
-import { shortenRule } from "../allow-rules";
+import { shortenRule } from "../allow-rules.ts";
 import type { AgentExit } from "../desktop";
 import type { ActivityItem, RunStats } from "../types";
-import { parseRateLimitEvent, type RateLimits } from "../usage-math";
+import { createTeamTracker, type TeamKnown, type TeamMember, type TeamSeed } from "../team-status.ts";
+import type { AutoActivity } from "../team-plan.ts";
+
+const LEAD_EDIT_TOOLS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
+/** 조사로 치지 않는 총괄 도구 (팀원 소통·질문·할 일 정리 등) */
+const LEAD_NEUTRAL_TOOLS = new Set(["SendMessage", "TaskOutput", "TaskStop", "TodoWrite", "AskUserQuestion", "ExitPlanMode", "ToolSearch"]);
+import { parseRateLimitEvent, type RateLimits } from "../usage-math.ts";
 import type { AgentProgress, AgentRunResult, AskQuestion, PermissionDecision, PermissionRequest } from "./types";
 
 type Input = Record<string, unknown>;
@@ -63,6 +69,11 @@ export function describeTool(name: string, input: Input, root: string): { label:
       return { label: "질문" };
     case "TodoWrite":
       return { label: "할 일 목록 갱신" };
+    case "Agent":
+    case "Task":
+      return { label: `팀원 호출: ${String(input.description ?? "")}`, detail: clip(String(input.prompt ?? ""), 30) };
+    case "SendMessage":
+      return { label: "팀원에게 전달", detail: clip(String(input.message ?? ""), 30) };
     default:
       return { label: name, detail: Object.keys(input).length ? clip(JSON.stringify(input, null, 2), 30) : undefined };
   }
@@ -117,14 +128,43 @@ export function buildControlResponse(request: PermissionRequest, decision: Permi
   return { type: "control_response", response: { subtype: "success", request_id: request.requestId, response } };
 }
 
-export function createClaudeStreamParser(root: string, permissionLabel: string) {
+export function createClaudeStreamParser(root: string, permissionLabel: string, teamSeeds: TeamSeed[] = [], carry: { known?: Record<string, TeamKnown> } = {}) {
   const texts: string[] = [];
   const activity: ActivityItem[] = [];
   let sessionId: string | undefined;
   let resultText: string | undefined;
   let isError = false;
   let denials = 0;
+  let compacted = false;
   let stats: RunStats | undefined;
+  let firstFive: RateLimits["fiveHour"];
+  let lastFive: RateLimits["fiveHour"];
+  /** 실행 동안 5시간 사용률 증가분(%p). 초기화 시각이 다르거나 값이 없으면 undefined */
+  const sessionPct = (): number | undefined => {
+    if (!firstFive || !lastFive || firstFive.resetsAt !== lastFive.resetsAt) return undefined;
+    return Math.max(0, Math.round((lastFive.utilization - firstFive.utilization) * 1000) / 10);
+  };
+  const team = createTeamTracker(teamSeeds, root, carry.known);
+  // 작업 흐름 박스를 만들 총괄 활동 기록
+  const lead = { researched: false, agents: false, leadEdited: false, latest: "other" as AutoActivity["latest"] };
+  const trackLead = (name: string) => {
+    if (name === "Agent" || name === "Task") {
+      lead.agents = true;
+      lead.latest = "agent";
+    } else if (LEAD_EDIT_TOOLS.has(name)) {
+      lead.leadEdited = true;
+      lead.latest = "edit";
+    } else if (!LEAD_NEUTRAL_TOOLS.has(name)) {
+      if (!lead.agents && !lead.leadEdited) lead.researched = true;
+      lead.latest = "research";
+    }
+  };
+  const autoOf = (members: TeamMember[], failed: boolean): AutoActivity => ({
+    ...lead,
+    wrapping: lead.agents && members.length > 0 && members.every((m) => m.state === "done" || m.state === "error" || m.state === "stopped"),
+    ...(failed ? { failed: true } : {}),
+  });
+  const parentOf = (event: Input) => (typeof event.parent_tool_use_id === "string" ? event.parent_tool_use_id : null);
 
   const find = (id: unknown) => activity.find((a) => a.id === id);
 
@@ -140,6 +180,7 @@ export function createClaudeStreamParser(root: string, permissionLabel: string) 
       switch (event.type) {
         case "system":
           if (event.subtype === "init" && typeof event.session_id === "string") sessionId = event.session_id;
+          if (event.subtype === "compact_boundary") compacted = true;
           if (event.subtype === "permission_denied") {
             const item = find(event.tool_use_id);
             if (item) {
@@ -148,13 +189,28 @@ export function createClaudeStreamParser(root: string, permissionLabel: string) 
             }
             return { changed: true };
           }
+          if (event.subtype === "task_notification") {
+            team.taskNotification(event.tool_use_id, event.status, event.summary, event.task_id);
+            return { changed: true };
+          }
           return { changed: false };
         case "assistant": {
-          const content = (event.message as { content?: unknown[] } | undefined)?.content ?? [];
-          for (const block of content as { type: string; id?: string; text?: string; name?: string; input?: Input }[]) {
-            if (block.type === "text" && block.text?.trim()) texts.push(block.text.trim());
+          const message = event.message as { content?: unknown[]; model?: unknown } | undefined;
+          const parent = parentOf(event);
+          team.model(parent, message?.model);
+          for (const block of (message?.content ?? []) as { type: string; id?: string; text?: string; name?: string; input?: Input }[]) {
+            // 팀원이 쓴 글은 총괄 답변에 섞지 않는다 (팀원의 보고는 Agent 도구 결과로 온다)
+            if (block.type === "text" && block.text?.trim()) {
+              if (parent) team.thinking(parent);
+              else {
+                texts.push(block.text.trim());
+              }
+            }
             if (block.type === "tool_use" && block.name) {
-              activity.push({ id: block.id ?? `tool-${activity.length}`, ...describeTool(block.name, block.input ?? {}, root) });
+              const id = block.id ?? `tool-${activity.length}`;
+              team.toolUse({ id, name: block.name, input: block.input ?? {}, parent });
+              if (!parent) trackLead(block.name === "SendMessage" && team.has(id) ? "Agent" : block.name); // 다시 부른 팀원도 팀원을 부린 것
+              activity.push({ id, ...describeTool(block.name, block.input ?? {}, root), ...(parent ? { by: team.entryOf(parent) } : {}) });
             }
           }
           return { changed: true };
@@ -164,9 +220,10 @@ export function createClaudeStreamParser(root: string, permissionLabel: string) 
           if (!Array.isArray(content)) return { changed: false };
           for (const block of content as Input[]) {
             if (block.type !== "tool_result") continue;
+            const text = toolResultText(block.content);
+            team.toolResult({ toolUseId: String(block.tool_use_id ?? ""), text, isError: block.is_error === true, parent: parentOf(event), extra: event.tool_use_result });
             const item = find(block.tool_use_id);
             if (!item) continue;
-            const text = toolResultText(block.content);
             item.output = text.length > MAX_OUTPUT ? `${text.slice(0, MAX_OUTPUT)}\n… (잘림)` : text;
             item.isError = block.is_error === true;
           }
@@ -177,9 +234,11 @@ export function createClaudeStreamParser(root: string, permissionLabel: string) 
           if (request.subtype !== "can_use_tool" || typeof event.request_id !== "string") return { changed: false };
           const toolName = String(request.tool_name ?? "");
           const input = (request.input ?? {}) as Input;
+          const byTeam = team.permission(request.tool_use_id);
           return {
-            changed: false,
+            changed: byTeam,
             permission: {
+              byRole: team.ownerRole(request.tool_use_id),
               requestId: event.request_id,
               toolName,
               description: typeof request.description === "string" ? request.description : undefined,
@@ -193,6 +252,10 @@ export function createClaudeStreamParser(root: string, permissionLabel: string) 
         case "rate_limit_event": {
           // 5시간·7일 사용량 (상단 사용량 막대용). 형식이 낯서면 무시한다
           const rateLimits = parseRateLimitEvent(event);
+          if (rateLimits?.fiveHour) {
+            firstFive ??= rateLimits.fiveHour;
+            lastFive = rateLimits.fiveHour;
+          }
           return rateLimits ? { changed: false, rateLimits } : { changed: false };
         }
         case "result":
@@ -200,9 +263,12 @@ export function createClaudeStreamParser(root: string, permissionLabel: string) 
           isError = event.is_error === true;
           if (typeof event.session_id === "string") sessionId = event.session_id;
           denials = Array.isArray(event.permission_denials) ? event.permission_denials.length : 0;
+          team.finish(isError);
           stats = {
             durationMs: typeof event.duration_ms === "number" ? event.duration_ms : undefined,
             costUsd: typeof event.total_cost_usd === "number" ? event.total_cost_usd : undefined,
+            model: team.leadModel(),
+            sessionPct: sessionPct(),
           };
           return { changed: true };
         default:
@@ -211,11 +277,15 @@ export function createClaudeStreamParser(root: string, permissionLabel: string) 
     },
 
     snapshot(): AgentProgress {
-      return { text: texts.join("\n\n"), activity: activity.map((a) => ({ ...a })) };
+      const members = team.snapshot();
+      return { text: texts.join("\n\n"), activity: activity.map((a) => ({ ...a })), team: members, auto: autoOf(members, false) };
     },
 
     finish(exit: AgentExit, stderr: string[]): AgentRunResult {
       const notes: string[] = [];
+      team.finish(isError || exit.cancelled === true, true);
+      const pct = sessionPct();
+      if (stats && pct !== undefined) stats = { ...stats, sessionPct: pct };
       let text = texts.join("\n\n") || resultText || "";
       if (exit.cancelled) {
         notes.push("사용자가 실행을 중지했습니다.");
@@ -229,7 +299,8 @@ export function createClaudeStreamParser(root: string, permissionLabel: string) 
       if (denials > 0) {
         notes.push(`실행하지 않은 작업이 ${denials}건 있습니다 (거부했거나 권한 설정 '${permissionLabel}' 때문).`);
       }
-      return { text, activity: activity.map((a) => ({ ...a })), sessionId, isError, cancelled: exit.cancelled, stats, notes };
+      const members = team.snapshot();
+      return { text, activity: activity.map((a) => ({ ...a })), team: members, auto: autoOf(members, isError || exit.cancelled === true), sessionId, isError, cancelled: exit.cancelled, stats, notes, ...(compacted ? { compacted: true } : {}) };
     },
   };
 }

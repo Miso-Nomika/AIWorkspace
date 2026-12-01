@@ -1,6 +1,8 @@
 "use client";
 
-import ReactMarkdown from "react-markdown";
+import { memo } from "react";
+import ReactMarkdown, { type Components } from "react-markdown";
+import type { PluggableList } from "unified";
 import remarkGfm from "remark-gfm";
 import { desktop } from "@/lib/desktop";
 
@@ -22,29 +24,30 @@ const STYLE = [
   "[&_hr]:my-3 [&_hr]:border-border",
 ].join(" ");
 
-export function Markdown({ text }: { text: string }) {
+const REMARK_PLUGINS: PluggableList = [[remarkGfm, { singleTilde: false }]];
+const COMPONENTS: Components = {
+  // 링크는 앱 화면 안에서 이동하지 않고(앱이 사라진다) 기본 브라우저로 연다. http(s)만 연다
+  a: ({ href, children }) => (
+    <a
+      href={href}
+      title={href}
+      onClick={(e) => {
+        e.preventDefault();
+        if (href && /^https?:\/\//i.test(href)) void desktop.openExternalUrl(href).catch(() => {});
+      }}
+    >
+      {children}
+    </a>
+  ),
+};
+
+// text가 같으면 다시 파싱하지 않는다 (긴 대화에서 다른 상태가 바뀔 때마다 전체 메시지를 다시 파싱하던 비용)
+export const Markdown = memo(function Markdown({ text }: { text: string }) {
   return (
     <div className={STYLE}>
-      <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
-        components={{
-          // 링크는 앱 화면 안에서 이동하지 않고(앱이 사라진다) 기본 브라우저로 연다. http(s)만 연다
-          a: ({ href, children }) => (
-            <a
-              href={href}
-              title={href}
-              onClick={(e) => {
-                e.preventDefault();
-                if (href && /^https?:\/\//i.test(href)) void desktop.openExternalUrl(href).catch(() => {});
-              }}
-            >
-              {children}
-            </a>
-          ),
-        }}
-      >
+      <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={COMPONENTS}>
         {text}
       </ReactMarkdown>
     </div>
   );
-}
+});

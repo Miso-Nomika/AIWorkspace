@@ -26,9 +26,41 @@ export interface UiState {
   homeSplit?: number;
   /** 프로젝트 화면 뷰어 아래 터미널: 열려 있는지, 뷰어 영역 높이 대비 터미널 높이 비율 */
   terminal?: { open?: boolean; ratio?: number };
+  /** 작업 흐름 패널: 접힘 여부와 높이(px) */
+  flowCollapsed?: boolean;
+  flowHeight?: number;
+  /** 작업 흐름의 왼쪽 팀원 열·오른쪽 지침 열 폭(px) */
+  flowTeamWidth?: number;
+  flowSideWidth?: number;
 }
 
-export const DEFAULT_PREFS: Prefs = { theme: "system", updatedAt: "" };
+export const FLOW_TEAM_MIN = 96;
+export const FLOW_TEAM_MAX = 360;
+export const FLOW_TEAM_DEFAULT = 176;
+export const FLOW_SIDE_MIN = 120;
+export const FLOW_SIDE_MAX = 480;
+export const FLOW_SIDE_DEFAULT = 208;
+
+export function normalizeFlowTeamWidth(value: unknown): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return FLOW_TEAM_DEFAULT;
+  return Math.min(FLOW_TEAM_MAX, Math.max(FLOW_TEAM_MIN, Math.round(value)));
+}
+
+export function normalizeFlowSideWidth(value: unknown): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return FLOW_SIDE_DEFAULT;
+  return Math.min(FLOW_SIDE_MAX, Math.max(FLOW_SIDE_MIN, Math.round(value)));
+}
+
+export const FLOW_MIN = 96;
+export const FLOW_MAX = 360;
+export const FLOW_DEFAULT = 220;
+
+export function normalizeFlowHeight(value: unknown): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return FLOW_DEFAULT;
+  return Math.min(FLOW_MAX, Math.max(FLOW_MIN, Math.round(value)));
+}
+
+export const DEFAULT_PREFS: Prefs = { theme: "dark", updatedAt: "" };
 const EMPTY_UI: UiState = {};
 
 export function normalizePrefs(value: unknown): Prefs | null {
@@ -56,7 +88,7 @@ function useSystemDark() {
 export function useTheme() {
   const [prefs, setPrefs] = useStoredState<Prefs>("prefs", DEFAULT_PREFS);
   const systemDark = useSystemDark();
-  const theme = normalizePrefs(prefs)?.theme ?? "system";
+  const theme = normalizePrefs(prefs)?.theme ?? "dark";
   const resolved: "light" | "dark" = theme === "system" ? (systemDark ? "dark" : "light") : theme;
   const setTheme = useCallback(
     (next: Theme) => setPrefs({ theme: next, updatedAt: new Date().toISOString() }),
@@ -78,7 +110,15 @@ export function useUiState() {
     setTerminal: (patch: { open?: boolean; ratio?: number }) => update({ terminal: { ...ui.terminal, ...patch } }),
     collapsed: { files: !!ui.collapsed?.files, code: !!ui.collapsed?.code },
     setCollapsed: (patch: { files?: boolean; code?: boolean }) => update({ collapsed: { ...ui.collapsed, ...patch } }),
-    toggleSidebar: () => update({ sidebarCollapsed: !ui.sidebarCollapsed }),
+    flowCollapsed: !!ui.flowCollapsed,
+    toggleFlowCollapsed: () => update({ flowCollapsed: !ui.flowCollapsed }),
+    flowHeight: normalizeFlowHeight(ui.flowHeight),
+    setFlowHeight: (flowHeight: number) => update({ flowHeight: normalizeFlowHeight(flowHeight) }),
+    flowTeamWidth: normalizeFlowTeamWidth(ui.flowTeamWidth),
+    setFlowTeamWidth: (flowTeamWidth: number) => update({ flowTeamWidth: normalizeFlowTeamWidth(flowTeamWidth) }),
+    flowSideWidth: normalizeFlowSideWidth(ui.flowSideWidth),
+    setFlowSideWidth: (flowSideWidth: number) => update({ flowSideWidth: normalizeFlowSideWidth(flowSideWidth) }),
+    toggleSidebar:() => update({ sidebarCollapsed: !ui.sidebarCollapsed }),
     setPanes: (panes: PaneRatios) => update({ panes }),
     setHomeSplit: (homeSplit: number) => update({ homeSplit }),
   };

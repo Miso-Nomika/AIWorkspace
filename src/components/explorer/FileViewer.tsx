@@ -36,7 +36,7 @@ export function FileViewer({ path, content, bytes, sheet, loading, error, diff, 
   if (!path) {
     return (
       <div className="flex h-full min-h-0 flex-col">
-        <div className="flex min-h-[37px] items-center justify-end border-b border-border px-4 py-1">{action}</div>
+        <div className="flex h-10 shrink-0 items-center justify-end border-b border-border px-4">{action}</div>
         <div className="flex flex-1 flex-col items-center justify-center gap-2 text-sm text-muted">
           <FileCode className="size-8" aria-hidden />
           파일을 선택하면 내용이 표시됩니다.
@@ -81,7 +81,7 @@ function Viewer({ path, content, bytes, sheet, loading, error, diff, action }: P
 
   return (
     <div ref={bind} className="flex h-full min-h-0 flex-col">
-      <div className="flex items-center gap-2 border-b border-border px-4 py-2">
+      <div className="flex h-10 shrink-0 items-center gap-2 border-b border-border px-4 text-xs">
         <span className="min-w-0 flex-1 truncate font-mono text-xs text-muted">{path}</span>
         {diff?.active ? (
           <div role="group" aria-label="변경 내용 보기 방식" className={TOGGLE}>

@@ -19,9 +19,33 @@ impl TrayState {
     }
 }
 
+/// 점검용 실행의 창을 놓는 화면 밖 좌표
+const OFFSCREEN_POS: i32 = -32000;
+
+/// 점검용 실행(AIWORKSPACE_DATA_DIR)이면 창을 화면 밖에 둔다. AIWS_CHECK_SHOW=1이면 평소처럼 보인다. 일반 실행에는 영향이 없다
+pub fn check_window_offscreen() -> bool {
+    offscreen_for(crate::data::is_test_run(), std::env::var_os("AIWS_CHECK_SHOW").as_deref().and_then(|v| v.to_str()))
+}
+
+fn offscreen_for(test_run: bool, show: Option<&str>) -> bool {
+    test_run && show != Some("1")
+}
+
+#[cfg(test)]
+#[path = "tests/tray.rs"]
+mod tests;
+
 /// 메인 창을 보이게 한다 (숨김·최소화 상태에서도).
 pub fn show_main_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
+        // 앱 점검용 실행: 사용자 화면에 창이 뜨지 않게 화면 밖에 두고(최소화하면 WebView2가 그리지 않아 CDP 점검이 멈춘다) 포커스·작업 표시줄도 건드리지 않는다
+        if check_window_offscreen() {
+            let _ = window.set_focusable(false);
+            let _ = window.set_skip_taskbar(true);
+            let _ = window.set_position(tauri::PhysicalPosition::new(OFFSCREEN_POS, OFFSCREEN_POS));
+            let _ = window.show();
+            return;
+        }
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();

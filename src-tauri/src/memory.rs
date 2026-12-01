@@ -23,14 +23,6 @@ const SNAPSHOT_PREFIX: &str = "memory-";
 const LEGACY_SUBDIR: [&str; 3] = ["AIWorkspace", "memory", "devices"];
 const BLOCK_BEGIN: &str = "<!-- AIWorkspace:memory:begin (AIWorkspace가 자동 관리하는 영역입니다. 직접 수정하지 마세요) -->";
 const BLOCK_END: &str = "<!-- AIWorkspace:memory:end -->";
-/// 프로젝트 메모리: 프로젝트 폴더의 CLAUDE.md 안에 앱이 덧붙이는 관리 영역 (Claude가 CLAUDE.md를 원래 자동으로 읽는다)
-const PROJECT_BEGIN: &str = "<!-- AIWorkspace:project-memory:begin (AIWorkspace가 학습한 이 프로젝트의 메모리입니다. 항목 줄은 직접 고치거나 지워도 되고, 이 주석 줄은 그대로 두세요) -->";
-const PROJECT_END: &str = "<!-- AIWorkspace:project-memory:end -->";
-const PROJECT_TITLE: &str = "## 프로젝트 메모리";
-/// 프로젝트 메모리의 줄 수 상한 (넘으면 오래된 줄부터 지운다) · 줄당 글자 수 상한 · 한 번에 받는 줄 수 상한
-const PROJECT_MAX_LINES: usize = 40;
-const PROJECT_MAX_LINE_CHARS: usize = 300;
-const PROJECT_MAX_ADD: usize = 10;
 
 fn is_safe_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
@@ -316,90 +308,6 @@ fn sync_global(path: Option<PathBuf>, content: Option<&str>) -> Result<Option<St
         fs::write(&path, next).map_err(|e| e.to_string())?;
     }
     Ok(content.map(|_| path.to_string_lossy().to_string()))
-}
-
-/// 줄을 비교용으로 정리한다: "- " 불릿 제거, 공백 정리, 소문자.
-fn normalize_line(line: &str) -> String {
-    let text = line.trim();
-    let text = text.strip_prefix("- ").or_else(|| text.strip_prefix('-')).unwrap_or(text);
-    text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
-}
-
-/// CLAUDE.md 내용(existing)의 프로젝트 메모리 영역에 줄을 덧붙인 새 내용과, 실제로 추가된 줄 수 · 영역의 전체 줄 수를 돌려준다.
-/// - 영역 밖(사용자가 쓴 내용)은 그대로 둔다. 영역이 없으면 파일 끝에 만든다.
-/// - 이미 있는 줄(불릿·공백 무시)과 같은 줄은 건너뛰고, 한 번에 PROJECT_MAX_ADD줄까지만 받는다. 줄은 PROJECT_MAX_LINE_CHARS자로 자른다.
-/// - 전체가 PROJECT_MAX_LINES줄을 넘으면 오래된(위쪽) 줄부터 지운다.
-/// - 파일이 CRLF(윈도우 줄바꿈)면 결과도 CRLF로 쓴다.
-pub fn add_project_memory(existing: &str, lines: &[String]) -> (String, usize, usize) {
-    let crlf = existing.contains("\r\n");
-    let text = existing.replace("\r\n", "\n");
-    // 현재 영역의 불릿 줄
-    let mut current: Vec<String> = match (text.find(PROJECT_BEGIN), text.find(PROJECT_END)) {
-        (Some(start), Some(end)) if end > start => text[start + PROJECT_BEGIN.len()..end]
-            .lines()
-            .map(str::trim)
-            .filter(|l| l.starts_with("- "))
-            .map(String::from)
-            .collect(),
-        _ => Vec::new(),
-    };
-    let mut seen: Vec<String> = current.iter().map(|l| normalize_line(l)).collect();
-    let mut added = 0;
-    for line in lines {
-        if added >= PROJECT_MAX_ADD {
-            break;
-        }
-        let key = normalize_line(line);
-        if key.is_empty() || seen.contains(&key) {
-            continue;
-        }
-        let body: String = line.trim().trim_start_matches("- ").split_whitespace().collect::<Vec<_>>().join(" ");
-        let body: String = body.chars().take(PROJECT_MAX_LINE_CHARS).collect();
-        current.push(format!("- {body}"));
-        seen.push(key);
-        added += 1;
-    }
-    if current.len() > PROJECT_MAX_LINES {
-        current.drain(..current.len() - PROJECT_MAX_LINES);
-    }
-    let total = current.len();
-    let next = if added == 0 {
-        text.clone()
-    } else {
-        let body = format!("{PROJECT_TITLE}\n\n{}", current.join("\n"));
-        apply_block(&text, PROJECT_BEGIN, PROJECT_END, Some(&body))
-    };
-    (if crlf { next.replace('\n', "\r\n") } else { next }, added, total)
-}
-
-#[derive(Serialize)]
-pub struct ProjectMemoryResult {
-    path: String,
-    added: usize,
-    total: usize,
-}
-
-/// 프로젝트 메모리(프로젝트 폴더 CLAUDE.md의 앱 관리 영역)에 학습한 줄을 덧붙인다. 파일이 없으면 만든다.
-#[tauri::command]
-pub async fn project_memory_add(app: AppHandle, root: String, lines: Vec<String>) -> Result<ProjectMemoryResult, String> {
-    if let Some(remote) = crate::remote::ops::resolve(&app, &root).await? {
-        // 원격 프로젝트: 원격 폴더의 CLAUDE.md에 쓴다 (공통 메모리는 이 PC에 그대로 있다)
-        let existing = crate::remote::ops::read_optional(&remote, "CLAUDE.md").await?.unwrap_or_default();
-        let (next, added, total) = add_project_memory(&existing, &lines);
-        let path = format!("{}/CLAUDE.md", remote.path);
-        if next != existing {
-            crate::remote::ops::write_replace(&remote.conn, &path, next.as_bytes()).await?;
-        }
-        return Ok(ProjectMemoryResult { path, added, total });
-    }
-    let root = crate::workspace::registered_root(&app, &root)?;
-    let path = root.join("CLAUDE.md");
-    let existing = fs::read_to_string(&path).unwrap_or_default();
-    let (next, added, total) = add_project_memory(&existing, &lines);
-    if next != existing {
-        fs::write(&path, next).map_err(|e| e.to_string())?;
-    }
-    Ok(ProjectMemoryResult { path: path.to_string_lossy().to_string(), added, total })
 }
 
 /// 에이전트가 참고할 메모리 파일을 쓴다.

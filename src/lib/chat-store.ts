@@ -31,12 +31,11 @@ import { DEFAULT_CHAT_MODEL, parseChatModel } from "./chat-models";
 import type { ChatProgress, ChatResult } from "./chat-parse";
 import { desktop, errorMessage } from "./desktop";
 import { prepareImage } from "./image-attach";
-import { activeMemories, normalizeMemory } from "./memory-merge";
-import { buildChatMemoryPrompt, CATEGORY_LABELS, extractLearned } from "./memory-prompt";
+import { buildChatMemoryPrompt, extractLearned, memoryNote } from "./memory-prompt";
+import { readMemory } from "./memory-store";
 import { getStored, newId, removeStored, setStored, useStoredState } from "./storage";
 import { playChatDoneSound } from "./notify-sound";
 import { learnIntoStore } from "./store";
-import type { Memory } from "./types";
 
 const CHATS_KEY = "chats";
 const messagesKey = (chatId: string) => `gchat:${chatId}`;
@@ -252,11 +251,6 @@ export interface Draft {
 const TIMEOUT_MESSAGE = "응답이 너무 오래 걸려 중단했습니다 (10분을 넘겼거나 3분 동안 아무 출력이 없었습니다). 질문을 나눠서 다시 시도해 보세요.";
 const CONTEXT_FULL_MESSAGE = "대화가 너무 길어 더 이어 갈 수 없습니다. 아래 \"새 세션으로 이어 가기\"를 눌러 최근 대화로 이어 가세요.";
 
-function activeMemoryList(): Memory[] {
-  const raw = getStored<unknown[]>("memories", EMPTY_LIST);
-  return activeMemories((Array.isArray(raw) ? raw : []).map(normalizeMemory).filter((m): m is Memory => !!m));
-}
-
 function describeFailure(result: ChatResult): string {
   if (result.timedOut) return TIMEOUT_MESSAGE;
   if (result.contextFull) return CONTEXT_FULL_MESSAGE;
@@ -310,7 +304,7 @@ async function runTurn(chatId: string, userMessage: GeneralMessage, attachments:
   const withBlocks = buildUserPrompt(userMessage.content, buildAttachmentBlocks(limited.items));
   const images = attachments.filter((a) => a.record.kind === "image" && a.record.path).map((a) => a.record.path as string);
   const turns = toTurns(history);
-  const system = buildChatMemoryPrompt(activeMemoryList(), { web });
+  const system = buildChatMemoryPrompt(readMemory(),{ web });
 
   let result: ChatResult | null = null;
   let failure: string | null = null;
@@ -364,8 +358,8 @@ async function runTurn(chatId: string, userMessage: GeneralMessage, attachments:
       if (skipLearning(result.activity, attachments.length)) {
         notes.push("웹 검색·첨부가 쓰인 대화라 메모리에는 저장하지 않았습니다.");
       } else {
-        const common = learned.filter((l) => l.scope !== "project");
-        if (common.length && learnIntoStore(common) > 0) notes.push(`메모리에 반영: ${common.map((l) => `${CATEGORY_LABELS[l.category]} · ${l.title}`).join(", ")}`);
+        const common = learned;
+        if (common.length && (await learnIntoStore(common)) > 0) notes.push(`메모리에 반영: ${common.map((l) => memoryNote(l)).join(", ")}`);
       }
     }
     assistant.content = visible || (result.cancelled ? "" : "(응답 없음)");

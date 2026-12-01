@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 import { Volume2 } from "lucide-react";
+import { SyncPanel } from "@/components/memory/SyncPanel";
 import { HostManager } from "@/components/remote/HostManager";
 import { PageHeader } from "@/components/ui/PageHeader";
 import { Switch } from "@/components/ui/Switch";
@@ -142,6 +143,10 @@ export function OptionsPanel() {
             </>
           }
         />
+      </section>
+
+      <section className="mt-6" aria-label="메모리 동기화">
+        <SyncPanel />
       </section>
 
       <section className="mt-6 rounded-xl border border-border bg-surface p-4" aria-label="원격 접속" data-testid="remote-hosts">

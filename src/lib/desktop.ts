@@ -5,7 +5,7 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { sshErrorMessage, type ClaudeLoginEvent, type ClaudeStatus, type SshDirListing, type SshHost, type SshTestReport } from "./ssh-core";
-import type { AgentId, FileNode, MainModel, PermissionMode, PlannerModel } from "./types";
+import type { AgentId, FileNode, PermissionMode, RunModel } from "./types";
 
 export interface AgentStatus {
   id: AgentId;
@@ -56,9 +56,20 @@ export interface AgentProcessRequest {
   sessionId?: string;
   permissionMode: PermissionMode;
   allowedTools: string[];
-  mainModel?: MainModel;
-  plannerModel?: PlannerModel;
+  leadModel?: RunModel;
   images?: { mediaType: string; data: string }[];
+  /** 이 프로젝트에서 켠 스킬 보관함 스킬 이름 */
+  enabledSkills?: string[];
+  /** 프로젝트 ID — 로컬 실행에서 이 프로젝트의 개인 메모 폴더를 AI에게 열어 준다 */
+  projectId?: string;
+}
+
+/** GitHub 링크 스킬 설치 결과: installed=false이고 hasScripts=true면 스크립트 확인이 필요해 아무것도 쓰지 않은 것 */
+export interface SkillInstallResult {
+  name: string;
+  files: number;
+  hasScripts: boolean;
+  installed: boolean;
 }
 
 /** 엑셀 한 시트 (Rust read_project_sheet). merges: [시작 행, 시작 열, 끝 행, 끝 열] (0부터) */
@@ -70,6 +81,14 @@ export interface SheetData {
   truncated: boolean;
   skipped: boolean;
 }
+export interface InstructionItem {
+  kind: "app" | "project" | "skill" | "library";
+  label: string;
+  /** 프로젝트 기준 상대 경로 (앱 지침은 null) */
+  path: string | null;
+  description: string;
+}
+
 export interface SheetBook {
   sheets: SheetData[];
 }
@@ -135,7 +154,14 @@ export const desktop = {
   createProjectDir: (parent: string, name: string) => invoke<string>("create_project_dir", { parent, name }),
   /** 파일 트리: 최상위는 항상 모두, expanded(프로젝트 기준 상대 경로)에 든 폴더만 안까지 읽는다 */
   listProjectFiles: (root: string, expanded: string[]) => invoke<FileListing>("list_project_files", { root, expanded }),
+  /** 프로젝트 개인 메모(앱 데이터의 메모.md) 읽기 — 없으면 빈 글 */
+  memoRead: (projectId: string) => invoke<string>("memo_read", { projectId }),
+  /** 개인 메모 통째로 쓰기 (1MB까지, 임시 파일을 거쳐 바꿔 씀) */
+  memoWrite: (projectId: string, content: string) => invoke<void>("memo_write", { projectId, content }),
+  /** 프로젝트의 개인 메모 폴더 지우기 (없어도 오류 없음) */
+  memoDelete: (projectId: string) => invoke<void>("memo_delete", { projectId }),
   readProjectFile: (root: string, path: string) => invoke<string>("read_project_file", { root, path }),
+  /** 프로젝트 안의 글 파일을 통째로 쓴다 (없으면 만들고 있으면 덮어씀, 폴더는 만들지 않음) */
   /** 파일 트리: 폴더(parent, ""=최상위) 안에 빈 파일·폴더를 만든다. 같은 이름이 있으면 실패. 새 항목의 상대 경로 */
   createProjectEntry: (root: string, parent: string, name: string, kind: "file" | "dir") =>
     invoke<string>("create_project_entry", { root, parent, name, kind }),
@@ -192,8 +218,19 @@ export const desktop = {
   /** 프로젝트 폴더 실시간 감시 시작 (이벤트 `project-fs-changed`). 시작하지 못하면 false → 주기적 확인으로 대신한다 */
   watchProject: (root: string) => invoke<boolean>("watch_project", { root }),
   unwatchProject: (root: string) => invoke<void>("unwatch_project", { root }),
-  /** 표준 문서(TODO.md, 기능명세서.md)가 없으면 만든다. 만든 파일 이름 목록 */
+  /** 표준 문서(작업현황.md)가 없으면 만든다(옛 TODO.md·기능명세서.md는 합쳐 옮긴다). 만든 파일 이름 목록 */
   ensureProjectDocs: (root: string) => invoke<string[]>("ensure_project_docs", { root }),
+  /** 작업 흐름 "지침" 탭 목록: 앱 지침 · 프로젝트 CLAUDE.md · .claude/skills 스킬 */
+  instructionsList: (root: string) => invoke<InstructionItem[]>("instructions_list", { root }),
+  skillsSync: (folder: string) => invoke<void>("skills_sync", { folder }),
+  /**
+   * GitHub 링크(폴더·SKILL.md 파일·저장소)의 스킬을 보관함에 설치한다 (같은 이름은 덮어쓴다 = 업데이트).
+   * 스크립트가 든 스킬은 allowScripts가 아니면 아무것도 쓰지 않고 installed=false로 돌려준다 (hasScripts=true로 사용자에게 확인을 받는다).
+   * 오류(문자열): INVALID_URL · NOT_FOUND · NO_SKILL_MD · BAD_NAME · TOO_LARGE · NETWORK · EXTERNAL_BLOCKED
+   */
+  skillsInstallUrl: (url: string, allowScripts: boolean) => invoke<SkillInstallResult>("skills_install_url", { url, allowScripts }),
+  skillsRead: (name: string) => invoke<string>("skills_read", { name }),
+  /** 앱이 Claude에게 넘기는 지침 파일 내용 */
   detectAgents: () => invoke<AgentStatus[]>("agent_detect"),
   /** 원격 PC에 접속해 시험한다 (OS·git·claude·감시 방식). trust=true면 처음 보는 호스트의 키를 신뢰하고 접속한다 */
   sshTest: (host: SshHost, trust = false) => invoke<SshTestReport>("ssh_test", { host, trust }),
@@ -251,6 +288,8 @@ export const desktop = {
   chatCodexModels: () => invoke<CodexModel[]>("chat_codex_models"),
   /** 실행 중 권한 요청에 대한 응답 (control_response) */
   respondAgent: (runId: string, message: unknown) => invoke<void>("agent_respond", { runId, message }),
+  /** 실행 중인 총괄에게 사용자 메시지를 더 보낸다 (닫혔으면 RUN_NOT_FOUND·RUN_INPUT_CLOSED로 거절) */
+  sendAgent: (runId: string, text: string) => invoke<void>("agent_send", { runId, text }),
   // 음악 (src-tauri/src/music.rs): yt-dlp로 유튜브 음원만 받아 앱 데이터 폴더에 두고 재생용으로 읽는다
   musicToolStatus: () => invoke<MusicToolStatus>("music_tool_status"),
   musicToolInstall: () => invoke<MusicToolStatus>("music_tool_install"),
@@ -286,6 +325,8 @@ export const desktop = {
   /** Rust가 자동으로(또는 트레이 메뉴로) 실행한 사용량 확인의 결과(rate_limit_event 한 줄)를 받는다. 구독 해제 함수를 돌려준다 */
   onUsageProbed: (callback: (line: string) => void) => listen<string>("usage-probed", (event) => callback(event.payload)),
   /** 대화 기록 분석 (Claude Code, 도구 없이). 결과 텍스트에 학습 태그가 담긴다 */
+  /** 점검용 실행(AIWORKSPACE_DATA_DIR)인지 */
+  isTestRun: () => invoke<boolean>("is_test_run_cmd"),
   memoryAnalyze: (prompt: string) => invoke<string>("memory_analyze", { prompt }),
   memoryExport: (markdown: string, globalMarkdown: string, claudeGlobal: boolean) =>
     invoke<{ path: string; claudeGlobal: string | null }>("memory_export", {
@@ -293,9 +334,6 @@ export const desktop = {
       globalMarkdown,
       claudeGlobal,
     }),
-  /** 프로젝트 메모리: 프로젝트 폴더 CLAUDE.md의 앱 관리 영역에 줄을 덧붙인다 (같은 줄은 건너뜀·40줄 상한). added: 실제로 추가된 줄 수 */
-  projectMemoryAdd: (root: string, lines: string[]) =>
-    invoke<{ path: string; added: number; total: number }>("project_memory_add", { root, lines }),
   /** 폴더 선택 대화상자. 취소하면 null */
   pickFolder: async (defaultPath?: string) => {
     const selected = await open({ directory: true, multiple: false, defaultPath });

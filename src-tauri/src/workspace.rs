@@ -1158,77 +1158,130 @@ pub fn open_external_url(url: String) -> Result<(), String> {
     cmd.spawn().map(|_| ()).map_err(|_| "OPEN_FAILED".to_string())
 }
 
-// ── 프로젝트 표준 문서 (TODO.md, 기능명세서.md) ──
+// ── 프로젝트 표준 문서 (작업현황.md) ──
 // 프로젝트를 열 때 없으면 만든다. 이미 있으면 절대 건드리지 않는다 (탐색기 외에 앱이 쓰는 유일한 프로젝트 파일).
 
-pub const PROJECT_DOCS: &[(&str, &str)] = &[
-    (
-        "TODO.md",
-        "# TODO
+pub const STATUS_DOC: &str = "작업현황.md";
+/// 옛 표준 문서 — 작업현황.md가 없고 이 둘이 있으면 합쳐서 작업현황.md로 옮긴다
+pub const OLD_TODO_DOC: &str = "TODO.md";
+pub const OLD_SPEC_DOC: &str = "기능명세서.md";
+
+pub const PROJECT_DOCS: &[(&str, &str)] = &[(
+    STATUS_DOC,
+    "# 작업 현황
+
+## 할 일
 
 앞으로 할 작업만 적습니다. 완료한 항목은 지우고 완료 이력은 남기지 않습니다.
 우선순위: 🔴 높음 · 🟡 보통 · ⚪ 낮음
 
-## 요약
+### 요약
 
 사용자가 한눈에 보고 지시할 수 있도록 남은 작업을 우선순위 순으로 한 줄씩 적습니다. 항목을 추가·삭제·변경하면 함께 고칩니다.
 
-| 번호 | 우선순위 | 한 줄 요약 |
-| --- | --- | --- |
+| 번호 | 우선순위 | 분류 | 한 줄 요약 |
+| --- | --- | --- | --- |
 
-## 상세
+### 상세
 
-<!-- 형식 (번호는 다시 쓰지 않음):
+<!-- 형식 (분류별 `#### 분류` 제목 아래에 적고, 번호는 다시 쓰지 않음):
 - [ ] **T01** 🔴 할 일 한 줄 요약
   - 완료 기준: 무엇이 되면 끝인지 (사용자가 확인할 수 있는 동작)
   - 범위·결정: 이미 정한 방식, 건드릴 파일, 하지 않을 것 (필요할 때만)
 -->
-",
-    ),
-    (
-        "기능명세서.md",
-        "# 기능명세서
 
-현재 실제로 구현된 기능만 적습니다. 계획·미구현 기능은 적지 않습니다(→ TODO.md).
+## 구현된 기능
 
-<!-- 형식: 큰 개념 그룹(##) 아래에 기능(###). 제목 깊이는 3 이하
-## 그룹 이름
+현재 실제로 구현된 기능만 적습니다. 계획·미구현 기능은 적지 않습니다(→ 할 일).
+
+<!-- 형식: 기능마다 두 줄
 ### 기능 이름
-- 목적:
-- 주요 동작:
-- 관련 파일:
+- 한 줄 설명 · 관련 파일
 -->
 ",
-    ),
-];
+)];
 
-/// 없는 표준 문서만 만든다. 만든 파일 이름 목록을 돌려준다.
-pub fn ensure_docs_in(root: &Path) -> Result<Vec<String>, String> {
-    let mut created = Vec::new();
-    for (name, template) in PROJECT_DOCS {
-        let path = root.join(name);
-        // 대소문자만 다른 파일(todo.md 등)도 기존 문서로 본다 (Linux)
-        let exists = path.exists()
-            || fs::read_dir(root).map_or(false, |entries| {
-                entries.flatten().any(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(name))
-            });
-        if exists {
-            continue;
+/// 제목 줄(`#`로 시작)을 한 단계 낮춘다. 코드 블록 안은 건드리지 않는다.
+fn demote_headings(text: &str) -> String {
+    let mut in_fence = false;
+    let mut out = Vec::new();
+    for line in text.replace("\r\n", "\n").lines() {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
         }
-        // create_new: 동시에 다른 곳에서 만들었더라도 덮어쓰지 않는다
-        match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(mut file) => {
-                std::io::Write::write_all(&mut file, template.as_bytes()).map_err(|e| e.to_string())?;
-                created.push(name.to_string());
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e.to_string()),
+        if !in_fence && line.starts_with('#') {
+            out.push(format!("#{line}"));
+        } else {
+            out.push(line.to_string());
         }
     }
-    Ok(created)
+    out.join("\n")
 }
 
-/// 등록된 프로젝트 폴더에 표준 문서(TODO.md, 기능명세서.md)가 없으면 만든다.
+/// 첫 번째 `# 제목` 줄을 빼고 나머지 앞뒤 공백을 정리한다.
+fn without_title(text: &str) -> String {
+    let text = text.replace("\r\n", "\n");
+    let trimmed = text.trim_start();
+    match trimmed.strip_prefix("# ") {
+        Some(rest) => rest.split_once('\n').map_or(String::new(), |(_, body)| body.to_string()).trim().to_string(),
+        None => trimmed.trim().to_string(),
+    }
+}
+
+/// 옛 TODO.md·기능명세서.md 내용을 작업현황.md 구조(`# 작업 현황` → `## 할 일` → `## 구현된 기능`)로 합친다. 없는 쪽은 빈 내용.
+pub fn merge_status_doc(todo: Option<&str>, spec: Option<&str>) -> String {
+    let todo_body = todo.map(|t| demote_headings(&without_title(t))).unwrap_or_default();
+    let spec_body = spec.map(|s| demote_headings(&without_title(s))).unwrap_or_default();
+    format!("# 작업 현황\n\n## 할 일\n\n{}\n\n## 구현된 기능\n\n{}\n", todo_body.trim(), spec_body.trim())
+}
+
+/// 폴더 안에서 대소문자만 다른 이름까지 같은 문서로 보고 실제 경로를 찾는다 (Linux)
+fn find_doc(root: &Path, name: &str) -> Option<PathBuf> {
+    let path = root.join(name);
+    if path.exists() {
+        return Some(path);
+    }
+    fs::read_dir(root).ok()?.flatten().find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(name)).map(|e| e.path())
+}
+
+/// 작업현황.md가 없으면 만든다. 옛 TODO.md·기능명세서.md가 있으면 합쳐서 만들고, 새 파일을 쓴 뒤에만 옛 파일을 지운다(읽기·쓰기에 실패하면 아무것도 지우지 않는다).
+/// 만든 파일 이름 목록을 돌려준다.
+pub fn ensure_docs_in(root: &Path) -> Result<Vec<String>, String> {
+    if find_doc(root, STATUS_DOC).is_some() {
+        return Ok(Vec::new());
+    }
+    let old_todo = find_doc(root, OLD_TODO_DOC);
+    let old_spec = find_doc(root, OLD_SPEC_DOC);
+    let content = if old_todo.is_some() || old_spec.is_some() {
+        let read = |p: &Option<PathBuf>| -> Result<Option<String>, String> {
+            match p {
+                Some(p) => fs::read(p).map(|b| Some(String::from_utf8_lossy(&b).to_string())).map_err(|e| e.to_string()),
+                None => Ok(None),
+            }
+        };
+        merge_status_doc(read(&old_todo)?.as_deref(), read(&old_spec)?.as_deref())
+    } else {
+        PROJECT_DOCS[0].1.to_string()
+    };
+    // create_new: 동시에 다른 곳에서 만들었더라도 덮어쓰지 않는다
+    match fs::OpenOptions::new().write(true).create_new(true).open(root.join(STATUS_DOC)) {
+        Ok(mut file) => {
+            if let Err(e) = std::io::Write::write_all(&mut file, content.as_bytes()) {
+                drop(file);
+                let _ = fs::remove_file(root.join(STATUS_DOC));
+                return Err(e.to_string());
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(Vec::new()),
+        Err(e) => return Err(e.to_string()),
+    }
+    for old in [old_todo, old_spec].into_iter().flatten() {
+        let _ = fs::remove_file(old);
+    }
+    Ok(vec![STATUS_DOC.to_string()])
+}
+
+/// 등록된 프로젝트 폴더에 작업현황.md가 없으면 만든다 (옛 TODO.md·기능명세서.md는 합쳐서 옮긴다).
 #[tauri::command]
 pub async fn ensure_project_docs(app: AppHandle, root: String) -> Result<Vec<String>, String> {
     if let Some(remote) = crate::remote::ops::resolve(&app, &root).await? {

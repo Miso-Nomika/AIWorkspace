@@ -7,13 +7,12 @@
 // - 수동: 메모리 화면의 "대화 기록에서 학습".
 // 응답마다 하는 즉시 학습(ChatPanel의 aiws-memory 태그)과 함께 동작한다.
 
-import { useSyncExternalStore } from "react";
 import { desktop, errorMessage, isDesktop } from "./desktop";
-import { normalizeMemory } from "./memory-merge";
 import { buildHistoryLearnPrompt, extractLearned, HISTORY_LEARN_LIMIT } from "./memory-prompt";
+import { readMemory } from "./memory-store";
 import { getStored, setStored, whenStorageReady } from "./storage";
 import { learnIntoStore } from "./store";
-import type { ChatMessage, Memory, Project } from "./types";
+import type { ChatMessage, Project } from "./types";
 
 export interface LearnSettings {
   /** 자동 학습 사용 (기본 켜짐) */
@@ -36,12 +35,10 @@ export interface LearnState {
 }
 
 let state: LearnState = { status: "idle", message: null, learned: [] };
-const listeners = new Set<() => void>();
 let running: Promise<LearnState> | null = null;
 
 function setState(next: LearnState) {
   state = next;
-  listeners.forEach((l) => l());
 }
 
 export function getLearnSettings(): LearnSettings {
@@ -77,15 +74,14 @@ async function run(): Promise<LearnState> {
   }
   setState({ status: "running", message: `대화 ${messages.length}개를 분석하는 중…`, learned: [] });
   try {
-    const memories = getStored<Memory[]>("memories", []).map(normalizeMemory).filter((m): m is Memory => !!m);
-    const output = await desktop.memoryAnalyze(buildHistoryLearnPrompt(messages, memories));
+    const output = await desktop.memoryAnalyze(buildHistoryLearnPrompt(messages, readMemory()));
     const { learned } = extractLearned(output, HISTORY_LEARN_LIMIT);
-    const changed = learnIntoStore(learned);
+    const changed = await learnIntoStore(learned);
     setLearnSettings({ lastMessageAt: messages[messages.length - 1].at, lastRunAt: new Date().toISOString() });
     const next: LearnState = {
       status: "done",
       message: changed ? `${changed}개 항목을 메모리에 반영했습니다.` : "새로 반영할 취향이 없습니다.",
-      learned: changed ? learned.map((l) => l.title) : [],
+      learned: changed ? learned.map((l) => l.content) : [],
     };
     setState(next);
     return next;
@@ -122,15 +118,3 @@ export function startAutoLearn() {
   });
 }
 
-function subscribe(listener: () => void) {
-  listeners.add(listener);
-  return () => {
-    listeners.delete(listener);
-  };
-}
-
-const SERVER_STATE: LearnState = { status: "idle", message: null, learned: [] };
-
-export function useLearnState(): LearnState {
-  return useSyncExternalStore(subscribe, () => state, () => SERVER_STATE);
-}

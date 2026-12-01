@@ -4,7 +4,7 @@
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useStoredState } from "./storage";
-import { ZOOM_DEFAULT, clampZoom, fractionOf, keyZoom, scrollShift, wheelZoom } from "./zoom-core";
+import { ZOOM_DEFAULT, clampZoom, fractionOf, keyZoom, scrollShift, visibleExtent, wheelZoom } from "./zoom-core";
 
 const SAVE_DELAY_MS = 300;
 const EMPTY: Record<string, number> = {};
@@ -26,6 +26,46 @@ interface Anchor {
   fx: number;
   fy: number;
   bottom: boolean;
+}
+
+/**
+ * 엔진마다 CSS zoom이 걸린 요소의 크기를 다르게 알려 준다: Chromium(WebView2)은 확대된(화면에 보이는) 크기를,
+ * WebKitGTK(Linux)는 확대 전 크기(보이는 크기 ÷ 확대 비율)를 준다. 같은 조건의 보이지 않는 요소를 한 번 재서 알아낸다(엔진 이름으로 가르지 않는다).
+ */
+let reportsUnzoomed: boolean | undefined;
+function rectsAreUnzoomed(): boolean {
+  if (reportsUnzoomed !== undefined) return reportsUnzoomed;
+  if (typeof document === "undefined" || !document.body) return false;
+  const probe = document.createElement("div");
+  probe.style.cssText = "position:fixed;left:-9999px;top:0;width:100px;height:100px;zoom:2;visibility:hidden;pointer-events:none";
+  document.body.appendChild(probe);
+  const width = probe.getBoundingClientRect().width;
+  probe.remove();
+  if (width === 0) return false; // 아직 재지 못했다 — 다음에 다시 잰다
+  reportsUnzoomed = width < 150; // 확대된 크기면 200, 확대 전 크기면 100
+  return reportsUnzoomed;
+}
+
+/** 요소 자신에 걸린 CSS zoom 배율 (zoom이 없으면 1 — 이미지·PDF처럼 CSS zoom을 쓰지 않는 내용은 보정하지 않는다) */
+function ownZoom(el: HTMLElement): number {
+  const raw = getComputedStyle(el).zoom;
+  const value = parseFloat(raw);
+  if (!Number.isFinite(value) || value <= 0) return 1;
+  return raw.trim().endsWith("%") ? value / 100 : value;
+}
+
+/** content의 화면 위치·크기 (CSS zoom이 걸린 내용만, 엔진 차이를 맞춰 보이는 값으로) */
+function contentBox(content: HTMLElement) {
+  const box = content.getBoundingClientRect();
+  const pct = ownZoom(content) * 100;
+  const unzoomed = pct !== 100 && rectsAreUnzoomed();
+  // WebKitGTK는 위치(left·top)도 확대 전 값으로 준다 (150%에서 실제 top -1910이 -1269.33으로) — 크기와 같은 조건으로 보이는 값으로 되돌린다
+  return {
+    left: visibleExtent(box.left, pct, unzoomed),
+    top: visibleExtent(box.top, pct, unzoomed),
+    width: visibleExtent(box.width, pct, unzoomed),
+    height: visibleExtent(box.height, pct, unzoomed),
+  };
 }
 
 /** content에서 위로 올라가며 처음 만나는 스크롤 영역 (root까지) */
@@ -59,7 +99,7 @@ export function useZoom(key: string, options: { stickBottom?: boolean } = {}) {
       const view = scroller.getBoundingClientRect();
       const x = point?.x ?? view.left + view.width / 2;
       const y = point?.y ?? view.top + view.height / 2;
-      const box = content.getBoundingClientRect();
+      const box = contentBox(content);
       anchor.current = {
         scroller,
         content,
@@ -82,7 +122,7 @@ export function useZoom(key: string, options: { stickBottom?: boolean } = {}) {
       a.scroller.scrollTop = a.scroller.scrollHeight;
       return;
     }
-    const box = a.content.getBoundingClientRect();
+    const box = contentBox(a.content);
     a.scroller.scrollLeft += scrollShift(box.left, box.width, a.fx, a.x);
     a.scroller.scrollTop += scrollShift(box.top, box.height, a.fy, a.y);
   }, [zoom]);

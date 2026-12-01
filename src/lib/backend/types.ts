@@ -1,5 +1,7 @@
-import type { ActivityItem, AgentId, FileNode, MainModel, PermissionMode, PlannerModel, Project, RunStats } from "../types";
+import type { ActivityItem, AgentId, FileNode, PermissionMode, Project, RunModel, RunStats } from "../types";
 import type { SheetBook } from "../desktop";
+import type { TeamKnown, TeamMember, TeamSeed } from "../team-status";
+import type { AutoActivity } from "../team-plan";
 
 /**
  * 프로젝트의 파일과 에이전트에 접근하는 방식.
@@ -18,18 +20,28 @@ export interface AgentRunRequest {
   permissionMode: PermissionMode;
   /** "항상 허용"한 규칙 */
   allowedTools: string[];
-  /** 실제 작업을 하는 모델 (없으면 sonnet) */
-  mainModel?: MainModel;
-  /** 기획(planner)을 맡는 모델 (없으면 opus) */
-  plannerModel?: PlannerModel;
+  /** 이번 실행에 쓰는 총괄 모델 (없으면 opus) */
+  leadModel?: RunModel;
   /** 첨부 이미지 (base64) */
   images?: { mediaType: string; data: string }[];
+  /** 이미 만든 팀원 — 전달 턴에서 깨우는 팀원을 추적하는 데 쓴다 */
+  teamSeeds?: TeamSeed[];
+  /** 앞선 실행에서 만든 팀원(agentId → 이름·등급·모델) — 이번 실행이 SendMessage로 다시 부르면 박스를 만들고 같은 스레드에 기록한다 */
+  teamKnown?: Record<string, TeamKnown>;
+  /** 이어 갈 세션이 지워져 세션 없이 다시 시도할 때 쓸 말 (옛 세션의 팀원 id 안내를 뺀 것). 없으면 prompt 그대로 */
+  freshPrompt?: string;
+  /** 이 프로젝트에서 켠 스킬 보관함 스킬 이름 */
+  enabledSkills?: string[];
 }
 
 /** 실행 중 화면에 보여줄 누적 상태 */
 export interface AgentProgress {
   text: string;
   activity: ActivityItem[];
+  /** 이번 실행에서 총괄이 부른 팀원들의 실시간 상태 (팀이 없으면 빈 배열) */
+  team: TeamMember[];
+  /** 작업 흐름 박스를 만드는 총괄 활동 기록 */
+  auto?: AutoActivity;
 }
 
 export interface AgentRunResult extends AgentProgress {
@@ -40,6 +52,8 @@ export interface AgentRunResult extends AgentProgress {
   stats?: RunStats;
   /** 사용자에게 알릴 참고 사항 (권한 거부 등) */
   notes: string[];
+  /** 이번 실행 중 Claude Code가 대화를 자동 요약했다 (compact_boundary) */
+  compacted?: boolean;
 }
 
 export interface AskQuestion {
@@ -61,6 +75,8 @@ export interface PermissionRequest {
   suggestedRule?: string;
   /** AskUserQuestion 도구: 사용자에게 묻는 질문 */
   questions?: AskQuestion[];
+  /** 팀원의 도구 때문에 생긴 요청이면 그 팀원의 역할 이름 (없으면 총괄) */
+  byRole?: string;
 }
 
 export type PermissionDecision =
@@ -76,6 +92,8 @@ export interface AgentRunHandlers {
 export interface AgentRun {
   result: Promise<AgentRunResult>;
   cancel(): void;
+  /** 실행 중인 총괄에게 사용자 메시지를 더 보낸다. 전달되면 true, 이미 끝났거나 입력이 닫혔으면 false(새 실행으로 보낸다) */
+  send(text: string): Promise<boolean>;
 }
 
 export interface FileListing {

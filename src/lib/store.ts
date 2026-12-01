@@ -6,24 +6,64 @@
 // 데이터 범위 (클라우드 동기화 기준)
 // - 기기 전용: projects, chat:<id>, session:<id>, device — 이 PC의 폴더 경로와 묶여 있어 동기화하지 않는다.
 // - 기기 전용(화면): ui(사이드바·패널 너비), setup(첫 실행 설정), learn(대화 기록 학습 상태).
-// - 동기화 대상: memories — 개인 취향·대화 방식·피드백. prefs — 테마.
-//   Google Drive 폴더로 모든 PC와 양방향 동기화한다 (memory-sync.ts, 마지막 수정 우선 + 삭제 기록).
+// - 동기화 대상: memories — 개인 취향 등 AI가 관리하는 글 한 덩어리. prefs — 테마.
+//   Google Drive 폴더로 모든 PC와 양방향 동기화한다 (memory-sync.ts, 나중에 쓴 쪽이 이김).
 
-import { useCallback, useMemo } from "react";
+import { useCallback, useEffect, useMemo } from "react";
+import { desktop, isDesktop } from "./desktop";
+import { trimBeforePreviousBoundary } from "./chat-trim";
 import { migrateProjects } from "./legacy";
-import { mergeLearnedIntoCore, upsertCore } from "./memory-core";
-import { activeMemories, normalizeMemory } from "./memory-merge";
+import { addPctSample, getPctSamples, PCT_SEED, runCost, setPctSamples, withModelSeen, type CostMark, type ModelSeen, type PctSamples } from "./models";
+import { mergeRoles, migrateMemberModels, removeRole, setRoleModel, type RosterRole } from "./team-roster";
+import { EMPTY_TEAM_CHAT, type TeamChatData } from "./team-thread";
+import { EMPTY_MEMORY, normalizeMemory } from "./memory-merge";
 import type { LearnedMemory } from "./memory-prompt";
+import { maybeCompactMemory } from "./memory-compact";
+import { learnMemory, migrateMemoryStorage, readMemory } from "./memory-store";
 import { getStored, newId, removeStored, setStored, useStoredState, whenStorageReady } from "./storage";
-import type { AgentId, ChatMessage, Memory, MemoryCategory, Project } from "./types";
+import type { AgentId, ChatMessage, Project } from "./types";
 
 const EMPTY_MESSAGES: ChatMessage[] = [];
 const EMPTY_PROJECTS: Project[] = [];
-const EMPTY_MEMORIES: Memory[] = [];
 const EMPTY_SESSIONS: Partial<Record<AgentId, string>> = {};
 const chatKey = (projectId: string) => `chat:${projectId}`;
 /** 에이전트별 대화 세션 ID (Claude Code --resume 용). 대화를 지우면 함께 지운다. */
 const sessionKey = (projectId: string) => `session:${projectId}`;
+/** 총괄이 만든 역할 명단 (프로젝트별, 이 PC 전용) */
+const teamKey = (projectId: string) => `team:${projectId}`;
+const EMPTY_ROSTER: RosterRole[] = [];
+/** 팀원별 대화 스레드 (프로젝트별, 이 PC 전용). 총괄 스레드는 chat:<id>를 그대로 쓴다 */
+const teamChatKey = (projectId: string) => `team-chat:${projectId}`;
+/** 직전 실행의 세션 누적 비용 (답변 하나의 비용을 계산하는 데 쓴다) */
+const costKey = (projectId: string) => `run-cost:${projectId}`;
+
+const EMPTY_SEEN: ModelSeen = {};
+
+/** 세션 % 추정 비율의 누적 합 (이 PC 전용). 앱을 켤 때 한 번 읽고, 답변이 저장될 때마다 더한다 */
+const PCT_KEY = "pct-samples";
+
+function loadPctSamples() {
+  setPctSamples(getStored<PctSamples>(PCT_KEY, PCT_SEED));
+}
+
+function recordPctSample(stats: { costUsd?: number; sessionPct?: number } | undefined) {
+  const prev = getPctSamples();
+  const next = addPctSample(prev, stats);
+  if (next === prev) return;
+  setPctSamples(next);
+  setStored(PCT_KEY, next);
+}
+
+/** 실행 때 본 모델 ID 기록 (별칭 → 실제 ID). 이 PC 전용 — 모델 선택 화면에 "Opus 5.5"를 보이는 데 쓴다 */
+export function useModelSeen(): ModelSeen {
+  return useStoredState<ModelSeen>("model-seen", EMPTY_SEEN)[0];
+}
+
+export function rememberModel(id: string | undefined) {
+  const prev = getStored<ModelSeen>("model-seen", EMPTY_SEEN);
+  const next = withModelSeen(prev, id);
+  if (next !== prev) setStored("model-seen", next);
+}
 
 export function useProjects() {
   const [projects, setProjects] = useStoredState<Project[]>("projects", EMPTY_PROJECTS);
@@ -49,6 +89,11 @@ export function useProjects() {
       setProjects((prev) => prev.filter((p) => p.id !== id));
       removeStored(chatKey(id));
       removeStored(sessionKey(id));
+      removeStored(teamKey(id));
+      removeStored(teamChatKey(id));
+      removeStored(costKey(id));
+      // 개인 메모 폴더도 지운다 (기다리지 않고, 실패는 기록만 한다)
+      if (isDesktop()) void desktop.memoDelete(id).catch((error) => console.error("[memo] 삭제 실패", error));
     },
     [setProjects],
   );
@@ -56,12 +101,83 @@ export function useProjects() {
   return { projects, createProject, updateProject, deleteProject };
 }
 
+/** 지금 저장된 팀 명단 (실행을 시작하는 순간에 읽는다) */
+export function getTeamRoster(projectId: string): RosterRole[] {
+  return getStored<RosterRole[]>(teamKey(projectId), EMPTY_ROSTER);
+}
+
+export function useTeamRoster(projectId: string) {
+  const [roster, setRoster] = useStoredState<RosterRole[]>(teamKey(projectId), EMPTY_ROSTER);
+  const addRoles = useCallback((roles: RosterRole[]) => setRoster((prev) => mergeRoles(prev, roles)), [setRoster]);
+  const deleteRole = useCallback((name: string) => setRoster((prev) => removeRole(prev, name)), [setRoster]);
+  const setModel = useCallback((name: string, model: string) => setRoster((prev) => setRoleModel(prev, name, model)), [setRoster]);
+  // 예전 프로젝트의 개발·테스트 모델 설정을 같은 이름의 역할로 한 번 옮기고 지운다
+  useEffect(() => {
+    if (!roster.length) return;
+    const projects = getStored<Project[]>("projects", EMPTY_PROJECTS);
+    const project = projects.find((p) => p.id === projectId);
+    if (!project?.memberModels) return;
+    const moved = migrateMemberModels(roster, project.memberModels);
+    if (moved !== roster) setRoster(moved);
+    setStored(
+      "projects",
+      projects.map((p) => (p.id === projectId ? { ...p, memberModels: undefined } : p)),
+    );
+  }, [roster, projectId, setRoster]);
+  return { roster, addRoles, deleteRole, setModel };
+}
+
+/**
+ * 실행 결과의 세션 누적 비용을 이번 실행 하나의 비용으로 바꾸고, 다음 실행을 위해 누적값을 기억한다.
+ * resumedFrom: 이번 실행이 이어받은 세션 ID. 결과에 비용이나 세션 ID가 없으면(중지 등) 기록을 그대로 둔다
+ */
+export function takeRunCost(projectId: string, totalUsd: number | undefined, sessionId: string | undefined, resumedFrom: string | undefined): number | undefined {
+  if (totalUsd === undefined) return undefined;
+  const cost = runCost(totalUsd, resumedFrom, getStored<CostMark | null>(costKey(projectId), null) ?? undefined);
+  if (sessionId) setStored<CostMark>(costKey(projectId), { sessionId, totalUsd });
+  return cost;
+}
+
+export function getTeamChat(projectId: string): TeamChatData {
+  return getStored<TeamChatData>(teamChatKey(projectId), EMPTY_TEAM_CHAT);
+}
+
+export function saveTeamChat(projectId: string, data: TeamChatData) {
+  // 새로 생긴 팀원 보고만 비율 누적에 더한다
+  const seen = new Set(Object.values(getTeamChat(projectId).threads).flatMap((t) => t.messages.map((m) => m.id)));
+  for (const t of Object.values(data.threads)) for (const m of t.messages) if (!seen.has(m.id)) recordPctSample(m);
+  setStored(teamChatKey(projectId), data);
+}
+
+export function useTeamChat(projectId: string) {
+  const [data, setData] = useStoredState<TeamChatData>(teamChatKey(projectId), EMPTY_TEAM_CHAT);
+  const update = useCallback((change: (prev: TeamChatData) => TeamChatData) => setData((prev) => change(prev)), [setData]);
+  return { data, update };
+}
+
 export function useChat(projectId: string) {
   const [messages, setMessages] = useStoredState<ChatMessage[]>(chatKey(projectId), EMPTY_MESSAGES);
 
   const addMessage = useCallback(
-    (msg: Omit<ChatMessage, "id" | "createdAt">) => {
-      setMessages((prev) => [...prev, { ...msg, id: newId(), createdAt: new Date().toISOString() }]);
+    (msg: Omit<ChatMessage, "id" | "createdAt">): string => {
+      recordPctSample(msg.stats);
+      const id = newId();
+      setMessages((prev) => {
+        const next = [...prev, { ...msg, id, createdAt: new Date().toISOString() }];
+        // 요약 경계가 생기면 이전 경계 앞의 대화를 지운다 (자동 학습이 처리한 것까지만)
+        if (!msg.compactBoundary) return next;
+        return trimBeforePreviousBoundary(next, getStored<{ lastMessageAt?: string | null }>("learn", {}).lastMessageAt ?? null);
+      });
+      return id;
+    },
+    [setMessages],
+  );
+
+  /** 저장된 메시지에 통계·참고 사항을 덧붙인다 (실행 중 굳힌 마지막 답에 마지막 결과를 붙일 때 쓴다) */
+  const patchMessage = useCallback(
+    (id: string, patch: Partial<Pick<ChatMessage, "stats" | "notes" | "compactBoundary">>) => {
+      recordPctSample(patch.stats);
+      setMessages((prev) => prev.map((m) => (m.id === id ? { ...m, ...patch } : m)));
     },
     [setMessages],
   );
@@ -78,57 +194,28 @@ export function useChat(projectId: string) {
     removeStored(sessionKey(projectId));
   }, [setMessages, projectId]);
 
-  return { messages, addMessage, sessions, setSession, clear };
+  return { messages, addMessage, patchMessage, sessions, setSession, clear };
 }
 
-const EMPTY_DEVICE = null as { id: string } | null;
-
 /**
- * 공통 메모리. 저장 형식에는 삭제 기록(deletedAt)이 남아 있고, 화면에는 활성 항목만 돌려준다.
+ * 공통 메모리(글 한 덩어리). 화면에서는 읽기만 하고, 고치는 것은 AI의 학습 태그(learnMemories)뿐이다.
  * 동기화는 memory-sync.ts가 이 데이터를 기준으로 백그라운드에서 처리한다.
  */
 export function useMemories() {
-  const [stored, setMemories] = useStoredState<Memory[]>("memories", EMPTY_MEMORIES);
-  const [device] = useStoredState("device", EMPTY_DEVICE);
-  const deviceId = device?.id ?? "web";
+  const [stored] = useStoredState<unknown>("memories", null);
+  const memory = useMemo(() => normalizeMemory(stored) ?? EMPTY_MEMORY, [stored]);
 
-  const all = useMemo(() => stored.map(normalizeMemory).filter((m): m is Memory => !!m), [stored]);
-  const memories = useMemo(() => activeMemories(all), [all]);
+  /** AI 응답에서 학습한 변경을 공통 메모리에 반영한다. 바뀐 항목 수를 돌려준다 */
+  const learnMemories = useCallback((items: LearnedMemory[]) => learnIntoStore(items), []);
 
-  /** 분류별 핵심 항목을 직접 고친다 (내용을 비우면 그 분류 항목을 삭제) */
-  const saveCore = useCallback(
-    (category: MemoryCategory, content: string) => {
-      setMemories((prev) => upsertCore(prev, category, content, deviceId, new Date().toISOString(), "manual"));
-    },
-    [setMemories, deviceId],
-  );
-
-  /** 삭제는 기록으로 남겨 다른 PC에도 전파한다 */
-  const deleteMemory = useCallback(
-    (id: string) => {
-      const now = new Date().toISOString();
-      setMemories((prev) =>
-        prev.map((m) =>
-          m.id === id ? { id: m.id, category: m.category, title: m.title, content: "", updatedAt: now, deletedAt: now, updatedBy: deviceId } : m,
-        ),
-      );
-    },
-    [setMemories, deviceId],
-  );
-
-  /** AI 응답에서 학습한 항목을 분류별 핵심 항목에 한 줄씩 덧붙인다. 바뀐 항목 수를 돌려준다 */
-  const learnMemories = useCallback((items: LearnedMemory[]) => learnIntoStore(items, deviceId), [deviceId]);
-
-  return { memories, saveCore, deleteMemory, learnMemories };
+  return { memory, learnMemories };
 }
 
-/** 학습 항목을 공통 메모리에 반영 (훅 밖 — 대화 기록 학습 등에서도 사용). 바뀐 항목 수 */
-export function learnIntoStore(items: LearnedMemory[], deviceId?: string): number {
-  if (!items.length) return 0;
-  const by = deviceId ?? getStored<{ id: string } | null>("device", null)?.id ?? "web";
-  const prev = getStored<Memory[]>("memories", EMPTY_MEMORIES);
-  const { list, changed } = mergeLearnedIntoCore(prev, items, by, new Date().toISOString());
-  if (changed) setStored("memories", list);
+/** 학습 항목을 공통 메모리에 반영 (훅 밖 — 대화 기록 학습 등에서도 사용). 저장 직전 Drive 최신본을 받아 그 위에 적용한다. 바뀐 항목 수 */
+export async function learnIntoStore(items: LearnedMemory[]): Promise<number> {
+  const changed = await learnMemory(items);
+  // 반영 뒤 글이 6,000자를 넘었으면 백그라운드로 압축한다
+  if (changed > 0) maybeCompactMemory(readMemory());
   return changed;
 }
 
@@ -137,6 +224,8 @@ export function learnIntoStore(items: LearnedMemory[], deviceId?: string): numbe
 /** 시연용 샘플 프로젝트와 그 대화 기록을 지우고, 다른 에이전트로 지정된 프로젝트를 Claude Code로 바꾼다 (legacy.ts). 메모리는 건드리지 않는다. */
 export async function cleanupLegacyData() {
   await whenStorageReady();
+  loadPctSamples();
+  migrateMemoryStorage();
   const result = migrateProjects(getStored<Project[]>("projects", EMPTY_PROJECTS));
   if (!result.changed) return;
   setStored("projects", result.projects);

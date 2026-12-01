@@ -43,7 +43,7 @@ export function ProjectHost() {
         return (
           <div
             key={id}
-            className={active ? "h-full" : "pointer-events-none invisible absolute inset-0"}
+            className={active ? "h-full" : "pointer-events-none invisible absolute inset-0 [content-visibility:hidden]"}
             aria-hidden={!active}
           >
             <ProjectWorkspace id={id} active={active} />

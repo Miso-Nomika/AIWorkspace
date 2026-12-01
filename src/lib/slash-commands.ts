@@ -8,7 +8,7 @@ export interface SlashCommand {
 }
 
 export const SLASH_COMMANDS: SlashCommand[] = [
-  { name: "model", usage: "/model [haiku|sonnet|opus]", hint: "작업 모델 확인·변경" },
+  { name: "model", usage: "/model [sonnet|opus|fable]", hint: "총괄 모델 확인·변경" },
   { name: "plan", usage: "/plan 요청 내용", hint: "코드는 바꾸지 않고 기획만 요청 (TODO에 정리)" },
   { name: "help", usage: "/help", hint: "명령 목록" },
 ];

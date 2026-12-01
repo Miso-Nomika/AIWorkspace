@@ -35,3 +35,8 @@ export function fractionOf(start: number, size: number, point: number): number {
 export function scrollShift(start: number, size: number, fraction: number, point: number): number {
   return start + fraction * size - point;
 }
+
+/** getBoundingClientRect가 준 크기를 화면에 보이는 크기로 (zoomPct = 그 요소에 걸린 확대 비율 %, unzoomed = 엔진이 확대 전 크기를 주는지) */
+export function visibleExtent(reported: number, zoomPct: number, unzoomed: boolean): number {
+  return unzoomed ? reported * (zoomPct / 100) : reported;
+}

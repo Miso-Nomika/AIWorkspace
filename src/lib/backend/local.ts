@@ -1,10 +1,13 @@
 // 로컬 백엔드: 이 기기의 프로젝트 폴더를 Rust 명령으로 읽고, 에이전트 CLI를 프로젝트 폴더에서 실행한다 (데스크톱 앱 전용).
 
-import { desktop } from "../desktop";
+import { desktop, type AgentExit } from "../desktop";
+import { ensureMemoryExported } from "../memory-sync";
 import { projectRoot } from "../ssh-core";
 import type { AgentId, PermissionMode, Project } from "../types";
 import { recordRateLimits } from "../usage";
+import { sendToRun } from "../agent-send";
 import { buildControlResponse, createClaudeStreamParser } from "./claude-stream";
+import { shouldRetryWithoutSession } from "./session-retry";
 import type { AgentRun, ProjectBackend } from "./types";
 
 export const PERMISSION_LABELS: Record<PermissionMode, string> = {
@@ -54,28 +57,38 @@ export const localBackend: ProjectBackend = {
 
   runAgent(req, { onProgress, onPermission }): AgentRun {
     const createParser = PARSERS[req.agent];
-    if (!createParser) return { result: Promise.reject(new Error("AGENT_NOT_SUPPORTED")), cancel() {} };
+    if (!createParser) return { result: Promise.reject(new Error("AGENT_NOT_SUPPORTED")), cancel() {}, send: () => Promise.resolve(false) };
 
     const root = rootOf(req.project);
-    const runId = crypto.randomUUID();
-    const parser = createParser(root, PERMISSION_LABELS[req.permissionMode]);
-    const stderr: string[] = [];
+    let runId = crypto.randomUUID();
+    let parser = createParser(root, PERMISSION_LABELS[req.permissionMode], req.teamSeeds, { known: req.teamKnown });
+    let stderr: string[] = [];
+    let retried = false; // 이어 갈 세션이 지워져 세션 없이 다시 시도했는지
 
-    const result = desktop
-      .runAgent(
+    // 에이전트용 메모리 파일(앱 지침)이 한 번이라도 써진 뒤에 시작한다 — 처음 설치한 직후 첫 실행에 앱 지침이 빠지지 않게 (Drive는 기다리지 않는다)
+    let cancelled = false;
+    // 프로세스가 뜨고 첫 출력이 올 때까지(= Rust가 표준 입력을 등록한 뒤까지) send를 미룬다 — 시작 직후 보낸 메시지가 RUN_NOT_FOUND로 밀려나지 않게
+    let markStarted: () => void = () => {};
+    let started = new Promise<void>((resolve) => (markStarted = resolve));
+    const start =(): Promise<AgentExit> => {
+        if (cancelled) return Promise.resolve({ code: null, cancelled: true });
+        const id = runId;
+        return desktop.runAgent(
         {
-          runId,
+          runId: id,
           agent: req.agent,
           root,
-          prompt: req.prompt,
-          sessionId: req.sessionId,
+          prompt: retried ? (req.freshPrompt ?? req.prompt) : req.prompt,
+          sessionId: retried ? undefined : req.sessionId,
           permissionMode: cliPermissionMode(req.permissionMode),
           allowedTools: req.allowedTools,
-          mainModel: req.mainModel,
-          plannerModel: req.plannerModel,
+          leadModel: req.leadModel,
           images: req.images,
+          enabledSkills: req.enabledSkills,
+          projectId: req.project.id,
         },
         (event) => {
+          markStarted();
           if (event.type === "stderr") {
             stderr.push(event.line);
             return;
@@ -87,13 +100,39 @@ export const localBackend: ProjectBackend = {
             // 사용자가 답할 때까지 CLI는 대기한다 (터미널의 승인 프롬프트와 같음)
             onPermission(permission)
               .catch(() => ({ behavior: "deny" as const, message: "응답할 수 없어 거부되었습니다." }))
-              .then((decision) => desktop.respondAgent(runId, buildControlResponse(permission, decision)))
+              .then((decision) => desktop.respondAgent(id, buildControlResponse(permission, decision)))
               .catch((error) => console.error("[agent] 권한 응답 실패", error));
           }
         },
-      )
-      .then((exit) => parser.finish(exit, stderr));
+        );
+    };
+    const finishRun = (exit: AgentExit) => parser.finish(exit, stderr);
+    const result = ensureMemoryExported()
+      .catch(() => undefined)
+      .then(start)
+      .then(finishRun)
+      .then((first) => {
+        // 이어 갈 세션이 지워졌으면(Claude Code가 오래된 대화를 정리함) 한 번만 세션 없이 같은 요청으로 다시 시도한다 (첫 시도의 오류는 보이지 않는다)
+        if (cancelled || !shouldRetryWithoutSession(req, first)) return first;
+        retried = true;
+        runId = crypto.randomUUID();
+        parser = createParser(root, PERMISSION_LABELS[req.permissionMode], req.teamSeeds, { known: {} }); // 옛 세션의 팀원 id는 쓸 수 없다
+        stderr = [];
+        started = new Promise<void>((resolve) => (markStarted = resolve));
+        return start().then(finishRun);
+      })
+      .finally(() => markStarted()); // 끝났거나 중지됐는데 첫 출력이 없었어도 기다리던 send를 풀어 준다
 
-    return { result, cancel: () => void desktop.cancelAgent(runId) };
+    return {
+      result,
+      cancel: () => {
+        cancelled = true; // 시작하기 전(메모리 파일을 쓰는 동안)에 중지하면 시작하지 않는다
+        void desktop.cancelAgent(runId);
+      },
+      send: async (text) => {
+        await started;
+        return sendToRun(() => desktop.sendAgent(runId, text));
+      },
+    };
   },
 };

@@ -30,11 +30,19 @@ struct Shared {
     buffer: Vec<u8>,
     sink: Option<Sink>,
     alive: bool,
+    /// 셸을 띄운 횟수 번호: 시작 감시가 셸을 다시 띄우면 올라간다. 옛 셸의 출력·종료는 번호가 달라 무시한다
+    generation: u64,
+    /// 이스케이프 시퀀스·제어 문자를 뺀 보이는 글자가 한 번이라도 나왔는지 (시작 감시용 — 읽을 때마다 갱신하고 버퍼를 다시 훑지 않는다)
+    output_seen: bool,
+    scan: VtScan,
 }
 
 impl Shared {
     /// 출력을 보관하고(최근 MAX_BUFFER만) 화면으로 넘긴다
     fn push(&mut self, bytes: &[u8]) {
+        if !self.output_seen && self.scan.feed(bytes) {
+            self.output_seen = true;
+        }
         self.buffer.extend_from_slice(bytes);
         if self.buffer.len() > MAX_BUFFER {
             let cut = self.buffer.len() - MAX_BUFFER;
@@ -65,49 +73,173 @@ fn strip_queries(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
+/// 셸이 끝났을 때 불리는 함수 (시작 감시가 셸을 다시 띄워도 같은 함수를 쓴다)
+type ExitFn = Arc<Mutex<Box<dyn Fn() + Send>>>;
+
+/// 시작한 셸이 이만큼 지나도 아무 출력이 없으면 멈춘 것으로 보고 한 번 다시 띄운다 (Windows ConPTY가 드물게 출력 없이 멈춘다)
+const START_WATCHDOG: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// 시작 감시가 셸을 다시 띄워야 하는지: 셸이 살아 있고, 아직 출력이 하나도 없고, 아직 다시 띄운 적이 없을 때만 (한 번만)
+pub(crate) fn needs_respawn(alive: bool, output_seen: bool, generation: u64) -> bool {
+    alive && !output_seen && generation == 0
+}
+
+/// 출력에서 "셸이 실제로 뭔가 썼는지"를 가리는 작은 VT 해석기. ConPTY(conhost)는 셸이 돌지 않아도 시작할 때 자기 제어 시퀀스
+/// (ESC[?9001h·ESC[2J 등)를 내보내므로 바이트 수만으로는 알 수 없다. 이스케이프 시퀀스(CSI·OSC·DCS 등)와 제어 문자·공백을 뺀 뒤
+/// 보이는 글자가 하나라도 나오면 출력이 있는 것이다. 읽기 조각이 시퀀스 중간에서 끊겨도 되도록 상태를 이어 간다.
+#[derive(Default, Clone, Copy, PartialEq, Debug)]
+enum VtState {
+    #[default]
+    Ground,
+    /// ESC 다음 (중간 문자 0x20~0x2f가 올 수 있다)
+    Esc,
+    /// ESC [ … 끝 문자(0x40~0x7e)까지
+    Csi,
+    /// ESC ] · ESC P · ESC X · ESC ^ · ESC _ … BEL 또는 ST(ESC \)까지
+    Str,
+    /// Str 안에서 ESC를 만났다 (다음이 `\`면 끝)
+    StrEsc,
+}
+
+#[derive(Default)]
+struct VtScan(VtState);
+
+impl VtScan {
+    /// 조각을 먹이고 보이는 글자가 있었는지 돌려준다
+    fn feed(&mut self, bytes: &[u8]) -> bool {
+        let mut printable = false;
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            match self.0 {
+                VtState::Ground => match b {
+                    0x1b => self.0 = VtState::Esc,
+                    0x00..=0x20 | 0x7f => {}
+                    _ => printable = true,
+                },
+                VtState::Esc => match b {
+                    b'[' => self.0 = VtState::Csi,
+                    b']' | b'P' | b'X' | b'^' | b'_' => self.0 = VtState::Str,
+                    0x20..=0x2f => {}
+                    0x1b => {}
+                    _ => self.0 = VtState::Ground,
+                },
+                VtState::Csi => match b {
+                    0x40..=0x7e => self.0 = VtState::Ground,
+                    0x1b => self.0 = VtState::Esc,
+                    _ => {}
+                },
+                VtState::Str => match b {
+                    0x07 => self.0 = VtState::Ground,
+                    0x1b => self.0 = VtState::StrEsc,
+                    _ => {}
+                },
+                VtState::StrEsc => {
+                    if b == b'\\' {
+                        self.0 = VtState::Ground;
+                    } else {
+                        self.0 = VtState::Esc;
+                        continue; // 이 글자는 새 ESC 시퀀스의 다음 글자로 다시 본다
+                    }
+                }
+            }
+            i += 1;
+        }
+        printable
+    }
+}
+
+/// PTY 한 쌍과 그 위의 셸 (다시 띄우면 통째로 바뀐다)
+struct Pty {
+    master: Box<dyn MasterPty + Send>,
+    writer: Box<dyn Write + Send>,
+    killer: Box<dyn ChildKiller + Send + Sync>,
+    size: PtySize,
+}
+
 /// 셸 하나와 연결된 PTY
 pub struct Session {
     /// 셸을 띄울 때마다 올라가는 번호 (옛 셸의 종료 알림이 새 셸에 섞이지 않게 구별한다)
     id: u64,
     shared: Arc<Mutex<Shared>>,
-    master: Box<dyn MasterPty + Send>,
-    writer: Box<dyn Write + Send>,
-    killer: Box<dyn ChildKiller + Send + Sync>,
+    pty: Arc<Mutex<Pty>>,
+    on_exit: ExitFn,
+}
+
+/// PTY를 열고 셸을 띄운 뒤 출력을 읽는 스레드와 끝나기를 기다리는 스레드를 시작한다. generation이 현재 번호와 다르면(다시 띄워 옛 셸이 된 경우) 출력·종료를 무시한다
+fn spawn_pty(cmd: CommandBuilder, size: PtySize, shared: &Arc<Mutex<Shared>>, generation: u64, on_exit: &ExitFn) -> Result<Pty, String> {
+    let pair = native_pty_system().openpty(size).map_err(|e| format!("PTY_FAILED: {e}"))?;
+    let mut child: Box<dyn Child + Send + Sync> = pair.slave.spawn_command(cmd).map_err(|e| format!("SHELL_FAILED: {e}"))?;
+    drop(pair.slave);
+    let mut reader = pair.master.try_clone_reader().map_err(|e| format!("PTY_FAILED: {e}"))?;
+    let writer = pair.master.take_writer().map_err(|e| format!("PTY_FAILED: {e}"))?;
+    let killer = child.clone_killer();
+
+    let out = shared.clone();
+    std::thread::spawn(move || {
+        let mut chunk = [0u8; 8192];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let mut s = out.lock().unwrap();
+                    if s.generation != generation {
+                        break;
+                    }
+                    s.push(&chunk[..n]);
+                }
+            }
+        }
+    });
+    // 셸이 끝나기를 기다린다 (ConPTY는 셸이 끝나도 읽기 쪽이 바로 닫히지 않는다)
+    let state = shared.clone();
+    let exit = on_exit.clone();
+    std::thread::spawn(move || {
+        let _ = child.wait();
+        {
+            let mut s = state.lock().unwrap();
+            if s.generation != generation {
+                return; // 시작 감시가 다시 띄우려고 끈 옛 셸 — 세션이 끝난 것이 아니다
+            }
+            s.alive = false;
+        }
+        (exit.lock().unwrap())();
+    });
+    Ok(Pty { master: pair.master, writer, killer, size })
 }
 
 impl Session {
     /// 셸을 띄운다. 셸이 끝나면 on_exit가 한 번 불린다.
     pub fn start(cmd: CommandBuilder, cols: u16, rows: u16, on_exit: impl Fn() + Send + 'static) -> Result<Session, String> {
-        let pair = native_pty_system()
-            .openpty(PtySize { rows: rows.max(2), cols: cols.max(2), pixel_width: 0, pixel_height: 0 })
-            .map_err(|e| format!("PTY_FAILED: {e}"))?;
-        let mut child: Box<dyn Child + Send + Sync> = pair.slave.spawn_command(cmd).map_err(|e| format!("SHELL_FAILED: {e}"))?;
-        drop(pair.slave);
-        let mut reader = pair.master.try_clone_reader().map_err(|e| format!("PTY_FAILED: {e}"))?;
-        let writer = pair.master.take_writer().map_err(|e| format!("PTY_FAILED: {e}"))?;
-        let killer = child.clone_killer();
+        let size = PtySize { rows: rows.max(2), cols: cols.max(2), pixel_width: 0, pixel_height: 0 };
         let shared = Arc::new(Mutex::new(Shared { alive: true, ..Default::default() }));
+        let on_exit: ExitFn = Arc::new(Mutex::new(Box::new(on_exit)));
+        let pty = spawn_pty(cmd, size, &shared, 0, &on_exit)?;
+        Ok(Session { id: 0, shared, pty: Arc::new(Mutex::new(pty)), on_exit })
+    }
 
-        let out = shared.clone();
+    /// 시작 감시: START_WATCHDOG 안에 아무 출력이 없으면 그 셸을 끄고 같은 세션 안에서 한 번만 다시 띄운다 (화면은 그대로 이어진다, 반복하지 않는다)
+    pub fn arm_start_watchdog(&self, cmd: CommandBuilder) {
+        let (shared, pty, on_exit) = (self.shared.clone(), self.pty.clone(), self.on_exit.clone());
         std::thread::spawn(move || {
-            let mut chunk = [0u8; 8192];
-            loop {
-                match reader.read(&mut chunk) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        out.lock().unwrap().push(&chunk[..n]);
-                    }
+            std::thread::sleep(START_WATCHDOG);
+            {
+                let mut s = shared.lock().unwrap();
+                if !needs_respawn(s.alive, s.output_seen, s.generation) {
+                    return;
+                }
+                s.generation = 1; // 옛 셸의 종료가 세션 종료로 번지지 않게 끄기 전에 올린다
+            }
+            let mut guard = pty.lock().unwrap();
+            let _ = guard.killer.kill();
+            match spawn_pty(cmd, guard.size, &shared, 1, &on_exit) {
+                Ok(new) => *guard = new,
+                Err(_) => {
+                    shared.lock().unwrap().alive = false;
+                    (on_exit.lock().unwrap())();
                 }
             }
         });
-        // 셸이 끝나기를 기다린다 (ConPTY는 셸이 끝나도 읽기 쪽이 바로 닫히지 않는다)
-        let state = shared.clone();
-        std::thread::spawn(move || {
-            let _ = child.wait();
-            state.lock().unwrap().alive = false;
-            on_exit();
-        });
-        Ok(Session { id: 0, shared, master: pair.master, writer, killer })
     }
 
     pub fn alive(&self) -> bool {
@@ -136,17 +268,19 @@ impl Session {
         if !self.alive() {
             return Err("TERMINAL_ENDED".into());
         }
-        self.writer.write_all(data).and_then(|_| self.writer.flush()).map_err(|e| format!("TERMINAL_WRITE_FAILED: {e}"))
+        let mut pty = self.pty.lock().unwrap();
+        pty.writer.write_all(data).and_then(|_| pty.writer.flush()).map_err(|e| format!("TERMINAL_WRITE_FAILED: {e}"))
     }
 
     pub fn resize(&self, cols: u16, rows: u16) -> Result<(), String> {
-        self.master
-            .resize(PtySize { rows: rows.max(2), cols: cols.max(2), pixel_width: 0, pixel_height: 0 })
-            .map_err(|e| format!("PTY_FAILED: {e}"))
+        let size = PtySize { rows: rows.max(2), cols: cols.max(2), pixel_width: 0, pixel_height: 0 };
+        let mut pty = self.pty.lock().unwrap();
+        pty.size = size;
+        pty.master.resize(size).map_err(|e| format!("PTY_FAILED: {e}"))
     }
 
     pub fn kill(&mut self) {
-        let _ = self.killer.kill();
+        let _ = self.pty.lock().unwrap().killer.kill();
     }
 
     #[cfg(test)]
@@ -289,6 +423,8 @@ fn start_session(app: &AppHandle, state: &TerminalState, key: &str, root: Option
     let id = state.next_id.fetch_add(1, Ordering::SeqCst) + 1;
     let handle = app.clone();
     let name = key.to_string();
+    // 시작 감시용 (Windows 로컬 셸만 — ssh는 접속이 오래 걸려 출력이 늦을 수 있다)
+    let watch_cmd = if cfg!(windows) && !root.is_some_and(|r| r.starts_with(remote::ROOT_PREFIX)) { Some(cmd.clone()) } else { None };
     let mut session = Session::start(cmd, cols, rows, move || {
         // 지금 이 이름표의 셸이 이 셸일 때만 알린다 (다시 시작하거나 끈 옛 셸의 종료는 알리지 않는다)
         let current = handle.state::<TerminalState>().sessions.lock().ok().and_then(|m| m.get(&name).map(|s| s.id));
@@ -297,6 +433,9 @@ fn start_session(app: &AppHandle, state: &TerminalState, key: &str, root: Option
         }
     })?;
     session.id = id;
+    if let Some(cmd) = watch_cmd {
+        session.arm_start_watchdog(cmd);
+    }
     Ok(session)
 }
 

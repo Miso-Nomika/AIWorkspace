@@ -4,4 +4,4 @@
 
 export const BOOT_KEY = "aiws-boot";
 
-export const BOOT_SCRIPT = `(function(){try{var b=JSON.parse(localStorage.getItem("${BOOT_KEY}")||"{}");var d=document.documentElement;var dark=b.theme==="dark"||(b.theme!=="light"&&matchMedia("(prefers-color-scheme: dark)").matches);d.classList.toggle("dark",dark);if(b.sidebarCollapsed)d.setAttribute("data-sidebar","collapsed");}catch(e){}})();`;
+export const BOOT_SCRIPT = `(function(){try{var b=JSON.parse(localStorage.getItem("${BOOT_KEY}")||"{}");var d=document.documentElement;var dark=b.theme==="dark"||!b.theme||(b.theme==="system"&&matchMedia("(prefers-color-scheme: dark)").matches);d.classList.toggle("dark",dark);if(b.sidebarCollapsed)d.setAttribute("data-sidebar","collapsed");}catch(e){}})();`;

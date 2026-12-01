@@ -14,7 +14,11 @@ pub fn sh_wrap(script: &str) -> Result<String, String> {
 
 /// 원격에서 실행할 스크립트: 프로젝트 폴더로 이동 → 첫 줄에 PID를 표준 오류로 알림 → 로그인 셸의 PATH로 claude 실행(exec이라 PID가 claude의 것)
 pub fn run_script(root_path: &str, claude_args: &[String]) -> Result<String, String> {
-    let mut inner = format!("{}exec claude", super::claude::PATH_PREFIX);
+    let mut inner = format!(
+        "{}export CLAUDE_AUTOCOMPACT_PCT_OVERRIDE={}; exec claude",
+        super::claude::PATH_PREFIX,
+        sh_quote(crate::agent::AUTOCOMPACT_PCT)?
+    );
     for arg in claude_args {
         inner.push(' ');
         inner.push_str(&sh_quote(arg)?);
@@ -25,7 +29,7 @@ pub fn run_script(root_path: &str, claude_args: &[String]) -> Result<String, Str
 
 /// 원격 PC 사용자의 전역 지침(`~/.claude/CLAUDE.md`·`~/.claude/rules/`)을 읽지 않게 하는 `--settings` 값.
 /// `--setting-sources project,local`만으로는 전역 CLAUDE.md가 막히지 않는 것을 실제 Claude Code(2.1.x)로 확인했다 — `claudeMdExcludes`가 막는다.
-/// 프로젝트 폴더의 CLAUDE.md는 그대로 읽힌다 (프로젝트 메모리).
+/// 프로젝트 폴더의 CLAUDE.md는 그대로 읽힌다.
 pub fn user_instructions_exclude_settings(home: &str) -> String {
     let home = home.trim_end_matches('/');
     serde_json::json!({ "claudeMdExcludes": [format!("{home}/.claude/CLAUDE.md"), format!("{home}/.claude/rules/**")] }).to_string()
@@ -52,7 +56,8 @@ pub async fn kill_remote(app: &AppHandle, host_id: &str, pid: u32) {
 
 /// 지침 파일(공통 메모리·planner 정의)을 원격 `~/.cache/aiworkspace/<기기 id>/`에 올린다. 내용이 같으면 올리지 않는다.
 /// 돌려주는 값: (공통 메모리 원격 경로, planner 정의 원격 경로, 원격 홈 폴더)
-pub async fn upload_support_files(app: &AppHandle, remote: &RemoteRoot, memory: Option<String>, agents_json: Option<(String, String)>) -> Result<(Option<String>, Option<String>, String), String> {
+/// 메모리 파일 이름을 정해 올린다
+pub async fn upload_support_files_named(app: &AppHandle, remote: &RemoteRoot, memory: Option<String>, memory_name: &str, agents_json: Option<(String, String)>) -> Result<(Option<String>, Option<String>, String), String> {
     let device = crate::data::load(app, "device").and_then(|v| v.get("id").and_then(|i| i.as_str().map(String::from))).unwrap_or_else(|| "local".into());
     let device: String = device.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
     let home = remote.conn.sftp.canonicalize(".").await.map_err(|e| super::map_sftp_error(&remote.conn, e))?;
@@ -76,7 +81,7 @@ pub async fn upload_support_files(app: &AppHandle, remote: &RemoteRoot, memory: 
         }
     };
     let memory_path = match memory {
-        Some(text) => Some(put("AIWORKSPACE_MEMORY.md".to_string(), text).await?),
+        Some(text) => Some(put(memory_name.to_string(), text).await?),
         None => None,
     };
     let agents_path = match agents_json {
@@ -84,6 +89,47 @@ pub async fn upload_support_files(app: &AppHandle, remote: &RemoteRoot, memory: 
         None => None,
     };
     Ok((memory_path, agents_path, home))
+}
+
+/// 이 실행의 스킬 플러그인 폴더를 원격 `~/.cache/aiworkspace/<기기 id>/skills-<실행 id>/`에 올리고 그 경로를 돌려준다.
+/// files: (상대 경로 `/` 구분, 내용). 실행이 끝나면 `remove_skills_dir`로 지운다
+pub async fn upload_skills_dir(app: &AppHandle, remote: &RemoteRoot, run_id: &str, files: &[(String, Vec<u8>)]) -> Result<String, String> {
+    let device = crate::data::load(app, "device").and_then(|v| v.get("id").and_then(|i| i.as_str().map(String::from))).unwrap_or_else(|| "local".into());
+    let device: String = device.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
+    let safe: String = run_id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+    let home = remote.conn.sftp.canonicalize(".").await.map_err(|e| super::map_sftp_error(&remote.conn, e))?;
+    let dir = format!("{}/.cache/aiworkspace/{device}/skills-{safe}", home.trim_end_matches('/'));
+    let mut dirs = vec![dir.clone()];
+    for (rel, _) in files {
+        if rel.split('/').any(|p| p.is_empty() || p == "." || p == "..") {
+            return Err("INVALID_PATH".into());
+        }
+        if let Some((parent, _)) = rel.rsplit_once('/') {
+            let d = format!("{dir}/{parent}");
+            if !dirs.contains(&d) {
+                dirs.push(d);
+            }
+        }
+    }
+    let mut cmd = format!("rm -rf -- {}", sh_quote(&dir)?);
+    for d in &dirs {
+        cmd.push_str(&format!(" && mkdir -p -- {}", sh_quote(d)?));
+    }
+    let made = remote.conn.exec(&cmd, Duration::from_secs(20)).await?;
+    if !made.success() {
+        return Err(format!("CONNECTION_FAILED: {}", made.stderr_text().trim()));
+    }
+    for (rel, data) in files {
+        write_replace(&remote.conn, &format!("{dir}/{rel}"), data).await?;
+    }
+    Ok(dir)
+}
+
+/// 올려 둔 스킬 플러그인 폴더를 지운다 (실패해도 무시)
+pub async fn remove_skills_dir(remote: &RemoteRoot, dir: &str) {
+    if let Ok(q) = sh_quote(dir) {
+        let _ = remote.conn.exec(&format!("rm -rf -- {q}"), Duration::from_secs(15)).await;
+    }
 }
 
 #[cfg(test)]

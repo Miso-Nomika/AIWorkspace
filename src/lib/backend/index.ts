@@ -39,7 +39,7 @@ function unavailable(message: string): ProjectBackend {
     readSheet: async () => {
       throw new Error(message);
     },
-    runAgent: () => ({ result: Promise.reject(new Error(message)), cancel() {} }),
+    runAgent: () => ({ result: Promise.reject(new Error(message)), cancel() {}, send: () => Promise.resolve(false) }),
   };
 }
 

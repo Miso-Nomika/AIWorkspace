@@ -1,17 +1,13 @@
 "use client";
 
-import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Fragment, memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, FileText, ImagePlus, Loader2, SendHorizontal, ShieldCheck, Square, X } from "lucide-react";
-import { ActivityList } from "./ActivityList";
 import { Markdown } from "./Markdown";
 import { PermissionPrompt } from "./PermissionPrompt";
-import { ZoomControl } from "@/components/ZoomControl";
-import { useZoom } from "@/lib/use-zoom";
 import { playChatDoneSound } from "@/lib/notify-sound";
 import { useAgentStatuses } from "@/lib/agent-status";
 import { getAgent } from "@/lib/agents";
 import {
-  PERMISSION_CHOICES,
   PERMISSION_HINTS,
   PERMISSION_LABELS,
   needsUserAnswer,
@@ -22,22 +18,34 @@ import {
   type ProjectBackend,
 } from "@/lib/backend";
 import { docUpdates } from "@/lib/doc-updates";
-import { desktop, errorMessage } from "@/lib/desktop";
-import { projectRoot } from "@/lib/ssh-core";
-import { looksSensitive } from "@/lib/memory-core";
+import { errorMessage } from "@/lib/desktop";
 import { helpText, matchSlash, parseSlash, planPrompt, type SlashAction } from "@/lib/slash-commands";
 import { MAX_ATTACHMENTS, isImageFile, prepareImage, type ImageAttachment } from "@/lib/image-attach";
-import { CATEGORY_LABELS, extractLearned } from "@/lib/memory-prompt";
-import { MAIN_MODEL_CHOICES, PLANNER_MODEL_CHOICES, formatRunStats, pickMainModel, pickPlannerModel, type ModelChoice } from "@/lib/models";
-import { useChat, useMemories } from "@/lib/store";
-import type { ChatMessage, PermissionMode, Project } from "@/lib/types";
+import { extractLearned, memoryNote } from "@/lib/memory-prompt";
+import { LEAD_MODEL_CHOICES, formatCost, formatRunStats, pickLeadModel, sessionPctTip } from "@/lib/models";
+import { getTeamChat, getTeamRoster, rememberModel, saveTeamChat, takeRunCost, useChat, useMemories, useTeamChat, useTeamRoster } from "@/lib/store";
+import { newId } from "@/lib/storage";
+import { enabledSkillsOf } from "@/lib/skills-store";
+import { rolesFromRun, stripRoleTags, withRosterPrompt } from "@/lib/team-roster";
+import { stripPlanTags } from "@/lib/team-plan";
+import { buildRelayPrompt, parseRelayResult } from "@/lib/team-relay";
+import { numberRoles, type TeamKnown, type TeamMember, type TeamSeed } from "@/lib/team-status";
+import { addRelayReply, addUserMessage, canWake, markRead, recentContext, recordTeamRun, setDraft } from "@/lib/team-thread";
+import { useTeam, type LiveTeam } from "@/components/project/TeamContext";
+import { ShowOlderButton, TeamSummaryLines, TeamThreadView, VISIBLE_RECENT } from "./TeamThreadView";
+import type { ChatMessage, PermissionMode, Project, RunModel } from "@/lib/types";
 
 interface Props {
   project: Project;
   backend: ProjectBackend;
   onPermissionModeChange: (mode: PermissionMode) => void;
   onAllowedToolsChange: (rules: string[]) => void;
-  onModelsChange: (models: Pick<Project, "mainModel" | "plannerModel">) => void;
+  onLeadModelChange: (model: Pick<Project, "leadModel">) => void;
+  /** 채팅 확대 비율(%)과 Ctrl+휠 연결 — 확대·축소 막대는 프로젝트 머리줄에 있어 ProjectWorkspace가 쥔다 */
+  zoom: number;
+  bindZoom: (el: HTMLElement | null) => void;
+  /** 팀원이 고친 파일을 뷰어에서 연다 (프로젝트 기준 상대 경로) */
+  onOpenFile?: (path: string) => void;
 }
 
 interface PendingPermission {
@@ -45,19 +53,36 @@ interface PendingPermission {
   resolve: (decision: PermissionDecision) => void;
 }
 
-export function ChatPanel({ project, backend, onPermissionModeChange, onAllowedToolsChange, onModelsChange }: Props) {
-  const { messages, addMessage, sessions, setSession } = useChat(project.id);
+export function ChatPanel({ project, backend, onPermissionModeChange, onAllowedToolsChange, onLeadModelChange, zoom, bindZoom: bind, onOpenFile }: Props) {
+  const { messages, addMessage, patchMessage, sessions, setSession } = useChat(project.id);
   const { learnMemories } = useMemories();
+  const { live, publish, target, setTarget, focusMessage, openThread, bumpLeadUnread } = useTeam();
+  const { data: teamData, update: updateTeamChat } = useTeamChat(project.id);
+  // 마지막 실행의 팀 상태 — 다음 요청을 보내기 전까지 조직도에 완료 상태로 남긴다
+  const [lastTeam, setLastTeam] = useState<Pick<LiveTeam, "members" | "activity" | "leadModel" | "auto">>({ members: [], activity: [] });
   const agents = useAgentStatuses();
   const [input, setInput] = useState("");
   const [run, setRun] = useState<AgentRun | null>(null);
   const [progress, setProgress] = useState<AgentProgress | null>(null);
+  // 실행 중 사용자가 보낸 메시지 앞에서 이미 저장 메시지로 굳힌 몫 (글자 수·내 활동 개수) — 실시간 말풍선과 마지막 저장 답은 그 뒤만 보여 준다
+  const [frozen, setFrozen] = useState({ text: 0, act: 0 });
+  const frozenRef = useRef({ text: 0, act: 0 });
+  const progressRef = useRef<AgentProgress | null>(null);
+  const sendQueueRef = useRef<Promise<void>>(Promise.resolve());
+  /** 이번 실행에서 마지막으로 굳힌 답 메시지 (마지막에 남은 글이 없으면 통계·참고 사항을 여기에 붙인다) */
+  const lastFrozenIdRef = useRef<string | null>(null);
   const [pending, setPending] = useState<PendingPermission[]>([]);
   const [attachments, setAttachments] = useState<ImageAttachment[]>([]);
   const [attachError, setAttachError] = useState<string | null>(null);
-  const { zoom, setZoom, bind } = useZoom("chat", { stickBottom: true });
+  // 긴 대화는 최근 VISIBLE_RECENT개만 보이고 위에서 펼친다(저장 안 함 — 프로젝트를 바꾸거나 앱을 다시 켜면 접힘)
+  const [openedFor, setOpenedFor] = useState<string | null>(null);
+  const hiddenCount = Math.max(0, messages.length - VISIBLE_RECENT);
+  const focusIndex = focusMessage ? messages.findIndex((m) => m.id === focusMessage) : -1;
+  if (openedFor !== project.id && focusIndex >= 0 && focusIndex < hiddenCount) setOpenedFor(project.id);
+  if (openedFor === project.id && hiddenCount === 0) setOpenedFor(null);
+  const hiddenStart = openedFor === project.id ? 0 : hiddenCount;
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const bottomRef = useRef<HTMLDivElement>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   useAutoGrow(inputRef, input);
   // 실행 도중 "항상 허용"한 규칙을 같은 실행의 다음 요청에도 바로 적용하기 위해 최신 값을 참조
@@ -72,6 +97,22 @@ export function ChatPanel({ project, backend, onPermissionModeChange, onAllowedT
     runRef.current = run;
     pendingRef.current = pending;
   }, [run, pending]);
+  // 조직도에 팀 상태를 올린다 (팀이 없고 총괄 상태도 그대로면 올리지 않아 스트림 중 불필요한 갱신을 피한다)
+  const publishedRef = useRef<LiveTeam | null>(null);
+  useEffect(() => {
+    const members = progress?.team ?? lastTeam.members;
+    const activity = (progress?.activity ?? lastTeam.activity).filter((a) => a.by);
+    // 실행 중이 아니고 팀원 기록이 없으면(앱을 다시 켠 뒤) 마지막 총괄 답변에 저장된 팀 요약으로 박스를 복원한다
+    let summary: LiveTeam["summary"];
+    if (!run && !members.length) summary = [...messages].reverse().find((m) => m.role === "assistant")?.team;
+    const lastUser = [...messages].reverse().find((m) => m.role === "user");
+    const auto = run ? progress?.auto : lastTeam.auto;
+    const next: LiveTeam = { members, activity, running: !!run, leadWaiting: pending.some((p) => !p.request.byRole), leadModel: lastTeam.leadModel, auto, request: lastUser?.content, requestAt: lastUser?.createdAt, summary };
+    const prev = publishedRef.current;
+    if (prev && !members.length && !prev.members.length && prev.summary === next.summary &&prev.request === next.request && prev.requestAt === next.requestAt && prev.running === next.running && prev.leadWaiting === next.leadWaiting && prev.leadModel === next.leadModel && JSON.stringify(prev.auto) === JSON.stringify(next.auto)) return;
+    publishedRef.current = next;
+    publish(next);
+  }, [progress, lastTeam, run, pending, publish, messages]);
   useEffect(
     () => () => {
       pendingRef.current.forEach((p) => p.resolve({ behavior: "deny", message: "화면이 닫혀 거부되었습니다." }));
@@ -89,9 +130,44 @@ export function ChatPanel({ project, backend, onPermissionModeChange, onAllowedT
   const agentName = getAgent(project.agent).name;
   const permissionMode = project.permissionMode ?? "default";
   const allowedTools = project.allowedTools ?? [];
-  const mainModel = pickMainModel(project.mainModel);
-  const plannerModel = pickPlannerModel(project.plannerModel);
+  const leadModel = pickLeadModel(project.leadModel);
+  const { roster, addRoles } = useTeamRoster(project.id);
   const isLocal = backend.kind === "local";
+  // ── 대화 상대 (총괄 / 팀원 스레드) ──
+  const liveNames = numberRoles(live.members);
+  const targetNames = [...new Set([...Object.keys(teamData.threads), ...liveNames, ...roster.map((r) => r.name)])];
+  const thread = target ? teamData.threads[target] : undefined;
+  const targetLive: TeamMember | undefined = target ? live.members.findLast((_, i) => liveNames[i] === target) : undefined;
+  const targetAccess = thread?.access ?? targetLive?.access ?? roster.find((r) => r.name === target)?.access ?? "member";
+  const inputValueRef = useRef(input);
+  const targetRef = useRef(target);
+  const draftsRef = useRef<Record<string, string>>({});
+  const prevTargetRef = useRef<string | null>(null);
+  useEffect(() => {
+    inputValueRef.current = input;
+    targetRef.current = target;
+  });
+  useEffect(() => {
+    // 역할이 지워져 대화 상대가 없어지면 총괄로 돌아간다
+    if (target && !targetNames.includes(target)) setTarget(null);
+  });
+  useEffect(() => {
+    // 대화 상대를 바꾸면 입력 중 글을 상대별로 보관하고 새 상대의 글을 불러온다
+    const prev = prevTargetRef.current;
+    if (prev === target) return;
+    prevTargetRef.current = target;
+    const current = inputValueRef.current;
+    draftsRef.current[prev ?? ""] = current;
+    if (prev) updateTeamChat((d) => setDraft(d, prev, current));
+    setInput(draftsRef.current[target ?? ""] ?? (target ? getTeamChat(project.id).threads[target]?.draft : "") ?? "");
+  }, [target, project.id, updateTeamChat]);
+  useEffect(() => {
+    // 열어 본 팀원 스레드의 새 답변은 읽은 것으로
+    if (target && thread && thread.messages.some((m) => m.from === "member" && m.createdAt > thread.readAt)) {
+      updateTeamChat((d) => markRead(d, target, new Date().toISOString()));
+    }
+  }, [target, thread, updateTeamChat]);
+
   const slashMatches = matchSlash(input);
   const status = agents.find(project.agent);
   // 실행할 수 없는 상태면 안내하고 입력을 막는다
@@ -106,9 +182,25 @@ export function ChatPanel({ project, backend, onPermissionModeChange, onAllowedT
         ? `${agentName}가 이 PC에 설치되어 있지 않습니다. 설치한 뒤 대시보드에서 다시 확인하세요.`
         : null;
 
+  // 새 메시지·대화 상대 전환 때 맨 아래로. 팀 링크로 특정 메시지를 열었을 때는 그 메시지 위치를 유지한다(TeamThreadView가 옮김)
+  const threadLength = thread?.messages.length ?? 0;
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ block: "end" });
-  }, [messages.length, progress, pending.length]);
+    if (focusMessage) return;
+    const toBottom = () => {
+      const el = scrollRef.current;
+      if (el) el.scrollTop = el.scrollHeight;
+    };
+    toBottom();
+    // 숨겼다 다시 보인 칸은 추정 높이로 먼저 잡히므로, 실제 높이로 그려진 뒤 한 번 더 맞춘다
+    let second = 0;
+    const first = requestAnimationFrame(() => {
+      second = requestAnimationFrame(toBottom);
+    });
+    return () => {
+      cancelAnimationFrame(first);
+      cancelAnimationFrame(second);
+    };
+  }, [messages.length, progress, pending.length, target, threadLength, focusMessage]);
 
   /** 권한 모드 변경. 자동 승인으로 바꾸면 이미 떠 있는 권한 요청도 바로 허용한다 (질문·계획 승인은 제외). */
   function changePermissionMode(mode: PermissionMode) {
@@ -120,6 +212,16 @@ export function ChatPanel({ project, backend, onPermissionModeChange, onAllowedT
     setPending((prev) => prev.filter((p) => !waiting.includes(p)));
     waiting.forEach((p) => p.resolve({ behavior: "allow" }));
   }
+
+  // 머리줄의 권한 버튼이 자동 승인으로 바꾸면 이미 기다리던 요청도 바로 허용한다 (changePermissionMode와 같은 처리)
+  useEffect(() => {
+    if (project.permissionMode !== "auto") return;
+    const waiting = pendingRef.current.filter((p) => !needsUserAnswer(p.request.toolName));
+    if (waiting.length === 0) return;
+    autoCountRef.current += waiting.length;
+    setPending((prev) => prev.filter((p) => !waiting.includes(p)));
+    waiting.forEach((p) => p.resolve({ behavior: "allow" }));
+  }, [project.permissionMode]);
 
   function decide(item: PendingPermission, decision: PermissionDecision) {
     if (decision.behavior === "allow" && decision.rememberRule && !allowedRef.current.includes(decision.rememberRule)) {
@@ -149,21 +251,20 @@ export function ChatPanel({ project, backend, onPermissionModeChange, onAllowedT
 
   /** 에이전트를 부르지 않는 슬래시 명령 (/help · /model · 잘못된 명령). 입력과 답을 대화에 남긴다 */
   function runLocalCommand(action: Exclude<SlashAction, { type: "none" }>, typed: string) {
-    const modelIds = MAIN_MODEL_CHOICES.map((c) => c.id).join(" · ");
+    const modelIds = LEAD_MODEL_CHOICES.map((c) => c.id).join(" · ");
     let reply: string;
     if (action.type === "help") {
       reply = helpText();
     } else if (action.type === "model") {
-      const choice = MAIN_MODEL_CHOICES.find((c) => c.id === action.arg);
+      const choice = LEAD_MODEL_CHOICES.find((c) => c.id === action.arg);
       if (choice) {
-        onModelsChange({ mainModel: choice.id, plannerModel });
-        reply = `작업 모델을 **${choice.label}**로 바꿨습니다. 다음 요청부터 적용됩니다.`;
+        onLeadModelChange({ leadModel: choice.id });
+        reply = `총괄 모델을 **${choice.label}**로 바꿨습니다. 다음 요청부터 적용됩니다.`;
       } else if (action.arg) {
         reply = `'${action.arg}'은(는) 없는 모델입니다. ${modelIds} 중에서 고르세요.`;
       } else {
-        const current = MAIN_MODEL_CHOICES.find((c) => c.id === mainModel)?.label ?? mainModel;
-        const planner = PLANNER_MODEL_CHOICES.find((c) => c.id === plannerModel)?.label ?? plannerModel;
-        reply = `작업 모델: **${current}** (기획 모델: ${planner}). 바꾸려면 "/model haiku"처럼 입력하세요 — ${modelIds}`;
+        const current = LEAD_MODEL_CHOICES.find((c) => c.id === leadModel)?.label ?? leadModel;
+        reply = `총괄 모델: **${current}**. 바꾸려면 "/model sonnet"처럼 입력하세요 — ${modelIds}`;
       }
     } else if (action.type === "plan") {
       reply = "기획할 내용을 함께 적어 주세요. 예: /plan 로그인 기능 추가";
@@ -175,38 +276,28 @@ export function ChatPanel({ project, backend, onPermissionModeChange, onAllowedT
     addMessage({ role: "assistant", content: reply, agent: project.agent });
   }
 
-  async function submit() {
-    const typed = input.trim();
-    if ((!typed && !attachments.length) || run || blockedReason) return;
-    // 슬래시 명령: 앱이 직접 처리한다 (/plan은 요청 문장을 만들어 에이전트에 보낸다)
-    const slash = parseSlash(typed);
-    if (slash.type !== "none" && !(slash.type === "plan" && slash.arg)) {
-      runLocalCommand(slash, typed);
-      return;
-    }
-    const text = slash.type === "plan" ? planPrompt(slash.arg) : typed || "첨부한 이미지를 확인해 줘.";
-    const sent = attachments;
-    setInput("");
-    setAttachments([]);
-    setAttachError(null);
-    addMessage({ role: "user", content: typed, agent: project.agent, images: sent.length ? sent.map((a) => a.preview) : undefined });
-
-    let current: AgentRun;
-    try {
-      current = backend.runAgent(
+  /** 에이전트 실행을 시작한다 (권한 요청은 같은 규칙으로 처리). 동기 오류는 호출한 쪽이 잡는다 */
+  function startRun(prompt: string, model: RunModel, images?: { mediaType: string; data: string }[], seeds?: TeamSeed[], carry?: { known?: Record<string, TeamKnown>; freshPrompt?: string }): AgentRun {
+    return backend.runAgent(
         {
           agent: project.agent,
           project,
-          prompt: text,
+          prompt,
           sessionId: sessions[project.agent],
           permissionMode,
           allowedTools,
-          mainModel,
-          plannerModel,
-          images: sent.length ? sent.map(({ mediaType, data }) => ({ mediaType, data })) : undefined,
+          leadModel: model,
+          images,
+          teamSeeds: seeds,
+          teamKnown: carry?.known,
+          freshPrompt: carry?.freshPrompt,
+          enabledSkills: enabledSkillsOf(project.id),
         },
         {
-          onProgress: setProgress,
+          onProgress: (p) => {
+            progressRef.current = p;
+            setProgress(p);
+          },
           onPermission: (request) =>
             new Promise<PermissionDecision>((resolve) => {
               // 같은 실행 중에 "항상 허용"한 규칙과 일치하면 다시 묻지 않는다
@@ -224,47 +315,64 @@ export function ChatPanel({ project, backend, onPermissionModeChange, onAllowedT
             }),
         },
       );
+  }
+
+  /** 팀원 대화에서 보낸 말을 전달 턴(싼 모델)으로 그 팀원에게 전달한다. 팀원의 답은 그 팀원의 스레드에만 남는다 */
+  async function submitToMember(typed: string) {
+    const role = target;
+    if (!role || !typed || run || blockedReason) return;
+    const before = getTeamChat(project.id).threads[role];
+    const resumedFrom = sessions[project.agent];
+    const wake = canWake(before, resumedFrom);
+    setInput("");
+    delete draftsRef.current[role];
+    saveTeamChat(project.id, addUserMessage(getTeamChat(project.id), role, newId(), typed, new Date().toISOString()));
+    const guide = roster.find((r) => r.name === role || r.name === role.replace(/ \d+$/, ""))?.guide;
+    const seeds: TeamSeed[] = wake && before?.toolUseId && before.agentId ? [{ id: before.toolUseId, role, access: targetAccess, title: "", agentId: before.agentId }] : [];
+    const prompt = buildRelayPrompt({ role, access: targetAccess, agentId: wake ? before?.agentId : undefined, guide, context: recentContext(before), message: typed });
+    const fail = (content: string) =>
+      saveTeamChat(project.id, addRelayReply(getTeamChat(project.id), role, { id: newId(), content, createdAt: new Date().toISOString(), status: "error" }));
+    let current: AgentRun;
+    try {
+      current = startRun(prompt, "haiku", undefined, seeds);
     } catch (error) {
-      addMessage({ role: "assistant", content: errorMessage(error), agent: project.agent, error: true });
+      fail(errorMessage(error));
       return;
     }
     setRun(current);
-    setProgress({ text: "", activity: [] });
+    setLastTeam({ members: [], activity: [] });
+    setProgress({ text: "", activity: [], team: [] });
     autoCountRef.current = 0;
     try {
       const result = await current.result;
+      // Claude Code의 비용은 이어진 세션 전체의 누적값이라 직전 누적값을 빼서 이번 실행 하나의 비용으로 바꾼다
+      if (result.stats) result.stats = { ...result.stats, costUsd: takeRunCost(project.id, result.stats.costUsd, result.sessionId, resumedFrom) };
       if (result.sessionId) setSession(project.agent, result.sessionId);
-      // 응답에 담긴 새 개인 취향·피드백을 공통 메모리에 반영하고 화면에서는 태그를 숨긴다
-      const { text: visibleText, learned } = extractLearned(result.text);
-      const notes = [...result.notes];
-      if (autoCountRef.current > 0) notes.push(`권한 요청 ${autoCountRef.current}건을 자동 승인했습니다.`);
-      // 공통 항목은 공통 메모리(Drive 동기화)로, scope="project" 항목은 이 프로젝트 폴더의 CLAUDE.md(프로젝트 메모리)로 나눠 저장한다
-      const commonItems = learned.filter((l) => l.scope !== "project");
-      if (commonItems.length && learnMemories(commonItems) > 0) {
-        notes.push(`메모리에 반영: ${commonItems.map((l) => `${CATEGORY_LABELS[l.category]} · ${l.title}`).join(", ")}`);
+      rememberModel(result.stats?.model);
+      const outcome = parseRelayResult(result.text, wake);
+      const workers = result.team.filter((m) => m.state !== "idle");
+      const woken = workers.find((m) => !!before?.agentId && m.agentId === before.agentId);
+      const member = outcome.kind === "relayed" ? woken : outcome.kind === "respawned" ? workers.find((m) => m !== woken) : undefined;
+      setLastTeam({ members: workers, activity: result.activity.filter((a) => a.by), leadModel: result.stats?.model });
+      if (result.cancelled) {
+        fail("전달을 중지했습니다.");
+      } else if (member && member.state === "done" && member.report) {
+        saveTeamChat(
+          project.id,
+          addRelayReply(
+            getTeamChat(project.id),
+            role,
+            { id: newId(), content: member.report, createdAt: new Date().toISOString(), model: member.model, files: member.files.length ? member.files : undefined, status: "done", via: outcome.kind === "respawned" ? "respawn" : "relay", durationMs: result.stats?.durationMs, costUsd: result.stats?.costUsd, sessionPct: result.stats?.sessionPct },
+            { agentId: member.agentId, toolUseId: member.of ?? member.id, leadSessionId: result.sessionId, lastModel: member.model },
+          ),
+        );
+      } else {
+        const why = member?.report || (outcome.kind === "respawned" ? outcome.reason : "") || (result.isError ? result.text : "");
+        fail(`팀원에게 전달하지 못했습니다.${why ? ` (${why.split("\n")[0].slice(0, 200)})` : ""}`);
       }
-      const projectItems = learned.filter((l) => l.scope === "project" && !looksSensitive(`${l.title} ${l.content}`));
-      const memoryRoot = backend.kind === "local" && project.location ? projectRoot(project.location) : undefined;
-      if (projectItems.length && memoryRoot) {
-        try {
-          const saved = await desktop.projectMemoryAdd(memoryRoot, projectItems.map((l) => l.content));
-          if (saved.added > 0) notes.push(`프로젝트 메모리에 저장: ${projectItems.map((l) => l.title).join(", ")}`);
-        } catch (error) {
-          notes.push(`프로젝트 메모리 저장 실패: ${errorMessage(error)}`);
-        }
-      }
-      addMessage({
-        role: "assistant",
-        content: visibleText || (result.cancelled ? "" : "(응답 없음)"),
-        agent: project.agent,
-        activity: result.activity.length ? result.activity : undefined,
-        notes: notes.length ? notes : undefined,
-        error: result.isError,
-        stats: result.stats,
-      });
       playChatDoneSound(result.cancelled ? "cancelled" : result.isError ? "error" : "done", "project");
     } catch (error) {
-      addMessage({ role: "assistant", content: errorMessage(error), agent: project.agent, error: true });
+      fail(errorMessage(error));
       playChatDoneSound("error", "project");
     } finally {
       setRun(null);
@@ -273,67 +381,232 @@ export function ChatPanel({ project, backend, onPermissionModeChange, onAllowedT
     }
   }
 
+  /** 실행 중인 총괄에게 메시지를 더 보낸다. 답은 같은 실행의 마지막 답변에 합쳐진다. 입력이 이미 닫혔으면 이번 실행이 끝난 뒤 새 실행으로 보낸다 */
+  async function sendWhileRunning(typed: string, current: AgentRun) {
+    const slash = parseSlash(typed);
+    if (slash.type !== "none" && !(slash.type === "plan" && slash.arg)) {
+      runLocalCommand(slash, typed);
+      return;
+    }
+    const text = slash.type === "plan" ? planPrompt(slash.arg) : typed;
+    setInput("");
+    // Enter를 누른 순간: 지금까지의 답을 저장 메시지로 굳히고 그 아래에 사용자 메시지를 바로 보여 준다 (대화가 시간 순서로 읽히게)
+    const snap = progressRef.current;
+    if (snap) {
+      const done = frozenRef.current;
+      // 닫히지 않은 학습·역할 태그 앞부분이 걸려 있으면 그 앞에서 자른다 (태그가 두 말풍선에 걸쳐 새지 않게)
+      const open = extractLearned(snap.text).text !== extractLearned(snap.text, 3, true).text || stripRoleTags(snap.text) !== stripRoleTags(snap.text, true);
+      const cut = open ? Math.max(done.text, snap.text.lastIndexOf("<")) : snap.text.length;
+      const part = stripPlanTags(stripRoleTags(extractLearned(snap.text.slice(done.text, cut)).text));
+      const own = snap.activity.filter((x) => !x.by);
+      const acts = own.slice(done.act);
+      if (part || acts.length) lastFrozenIdRef.current = addMessage({ role: "assistant", content: part, agent: project.agent, activity: acts.length ? acts : undefined });
+      frozenRef.current = { text: cut, act: own.length };
+      setFrozen(frozenRef.current);
+    }
+    addMessage({ role: "user", content: typed, agent: project.agent });
+    // 보내기는 순서대로 하나씩 (뒤에 보낸 말이 앞선 말을 앞지르지 못하게). 앞선 말이 "끝난 뒤 새 실행"으로 밀리면 뒤따르는 말도 그 뒤에서 차례로 간다
+    const turn = sendQueueRef.current.then(async () => {
+      let delivered = false;
+      try {
+        delivered = await current.send(text);
+      } catch (error) {
+        setAttachError(errorMessage(error));
+        return;
+      }
+      if (delivered) return;
+      await current.result.catch(() => undefined);
+      for (let i = 0; i < 50 && runRef.current; i++) await new Promise((r) => setTimeout(r, 100));
+      await submitRef.current(typed, true); // 이미 화면에 있으니 사용자 메시지는 다시 넣지 않는다 (이 새 실행이 끝나야 다음 말이 이어진다)
+    });
+    sendQueueRef.current = turn.catch(() => undefined);
+  }
+
+  /** handOver: 팀원 스레드의 "총괄에게 맡기기" — 같은 말을 총괄에게 그대로 보낸다 */
+  async function submit(handOver?: string, shown = false) {
+    const typed = (handOver ?? input).trim();
+    // 총괄이 실행 중이면(특히 팀원을 기다리며 쉬는 동안) 새 실행 대신 실행 중인 프로세스에 보낸다
+    if (run && !target && handOver === undefined && typed && !blockedReason) {
+      if (attachments.length) setAttachError("실행 중에는 이미지를 함께 보낼 수 없습니다.");
+      else void sendWhileRunning(typed, run);
+      return;
+    }
+    if ((!typed && !attachments.length && handOver === undefined) || run || blockedReason) return;
+    if (target && handOver === undefined) {
+      void submitToMember(typed);
+      return;
+    }
+    // 슬래시 명령: 앱이 직접 처리한다 (/plan은 요청 문장을 만들어 에이전트에 보낸다)
+    const slash = parseSlash(typed);
+    if (slash.type !== "none" && !(slash.type === "plan" && slash.arg)) {
+      runLocalCommand(slash, typed);
+      return;
+    }
+    const text = slash.type === "plan" ? planPrompt(slash.arg) : typed || "첨부한 이미지를 확인해 줘.";
+    const sent = handOver === undefined ? attachments : [];
+    if (handOver === undefined) {
+      setInput("");
+      setAttachments([]);
+      setAttachError(null);
+    }
+    if (!shown) addMessage({ role: "user", content: typed, agent: project.agent, images: sent.length ? sent.map((a) => a.preview) : undefined });
+
+    const resumedFrom = sessions[project.agent];
+    const threads = getTeamChat(project.id).threads;
+    const roster = getTeamRoster(project.id);
+    const wakeIds: Record<string, string> = {};
+    for (const r of roster) {
+      const t = threads[r.name];
+      if (t?.agentId && canWake(t, resumedFrom)) wakeIds[r.name] = t.agentId;
+    }
+    // 앞선 실행에서 만든 팀원: 총괄이 SendMessage로 다시 부르면 박스를 만들고 같은 이름의 스레드에 기록한다
+    const known: Record<string, TeamKnown> = {};
+    for (const [name, t] of Object.entries(threads)) {
+      if (t.agentId && canWake(t, resumedFrom)) known[t.agentId] = { name, access: t.access, model: t.lastModel, toolUseId: t.toolUseId };
+    }
+    let current: AgentRun;
+    try {
+      current = startRun(
+        withRosterPrompt(text, roster, wakeIds),
+        leadModel,
+        sent.length ? sent.map(({ mediaType, data }) => ({ mediaType, data })) : undefined,
+        undefined,
+        { known, freshPrompt: withRosterPrompt(text, roster) },
+      );
+    } catch (error) {
+      addMessage({ role: "assistant", content: errorMessage(error), agent: project.agent, error: true });
+      return;
+    }
+    setRun(current);
+    setLastTeam({ members: [], activity: [] });
+    setProgress({ text: "", activity: [], team: [] });
+    progressRef.current = null;
+    frozenRef.current = { text: 0, act: 0 };
+    setFrozen(frozenRef.current);
+    autoCountRef.current = 0;
+    try {
+      const result = await current.result;
+      // Claude Code의 비용은 이어진 세션 전체의 누적값이라 직전 누적값을 빼서 이번 실행 하나의 비용으로 바꾼다
+      if (result.stats) result.stats = { ...result.stats, costUsd: takeRunCost(project.id, result.stats.costUsd, result.sessionId, resumedFrom) };
+      setLastTeam({ members: result.team, activity: result.activity.filter((a) => a.by), leadModel: result.stats?.model, auto: result.auto });
+      if (result.sessionId) setSession(project.agent, result.sessionId);
+      // 응답에 담긴 새 개인 취향·피드백을 공통 메모리에 반영하고 화면에서는 태그를 숨긴다
+      // (실행 중 보낸 메시지 앞에서 이미 저장한 앞부분은 빼고 나머지만 이 답에 남긴다. 학습 태그는 전체 글에서 한 번만 처리한다)
+      const { learned } = extractLearned(result.text);
+      const head = frozenRef.current.text;
+      const rest = head > 0 && result.text.length >= head ? result.text.slice(head) : result.text;
+      const { text: learnedText } = extractLearned(rest);
+      // 옛 역할 태그와 계획 태그는 화면에서만 숨긴다 (팀 명단은 실제로 부른 팀원에서 채운다)
+      const visibleText = stripPlanTags(stripRoleTags(learnedText));
+      const notes = [...result.notes];
+      if (autoCountRef.current > 0) notes.push(`권한 요청 ${autoCountRef.current}건을 자동 승인했습니다.`);
+      // 학습 항목은 공통 메모리에 저장한다 (Drive 동기화)
+      if (learned.length && (await learnMemories(learned)) > 0) {
+        notes.push(`메모리에 반영: ${learned.map((l) => memoryNote(l)).join(", ")}`);
+      }
+      rememberModel(result.stats?.model);
+      // 팀원이 일했으면 팀원별 스레드에 기록하고 총괄 답변에는 요약과 한 줄 링크만 남긴다 (팀원의 도구 기록은 저장하지 않는다)
+      let team: ChatMessage["team"];
+      let teamLinks: ChatMessage["teamLinks"];
+      const worked = result.team.filter((m) => m.state !== "idle");
+      if (worked.length) {
+        const out = recordTeamRun(getTeamChat(project.id), worked, { now: new Date().toISOString(), leadSessionId: result.sessionId, newId });
+        saveTeamChat(project.id, out.data);
+        // 실제로 부른 팀원 중 명단에 없는 것을 명단에 넣어 다시 켠 뒤에도 팀원 열에 남게 한다 (× 삭제는 명단·스레드 둘 다 지운다)
+        const extra = rolesFromRun(getTeamRoster(project.id), worked);
+        if (extra.length) addRoles(extra);
+        team = out.summaries;
+        teamLinks = out.links;
+      }
+      const ownActivity = result.activity.filter((a) => !a.by).slice(frozenRef.current.act);
+      const split = frozenRef.current.text > 0 || frozenRef.current.act > 0;
+      if (targetRef.current !== null) bumpLeadUnread();
+      const frozenId = lastFrozenIdRef.current;
+      if (split && frozenId && !visibleText && !ownActivity.length && !team && !teamLinks && !result.isError && !result.compacted) {
+        // 남은 글이 없으면 빈 말풍선을 만들지 않고, 통계·참고 사항을 이번 실행에서 마지막으로 굳힌 답에 붙인다
+        patchMessage(frozenId, { stats: result.stats, notes: notes.length ? notes : undefined });
+      } else {
+        addMessage({
+          role: "assistant",
+          content: visibleText || (result.cancelled || split ? "" : "(응답 없음)"),
+          agent: project.agent,
+          activity: ownActivity.length ? ownActivity : undefined,
+          notes: notes.length ? notes : undefined,
+          error: result.isError,
+          stats: result.stats,
+          team,
+          teamLinks,
+          ...(result.compacted ? { compactBoundary: true } : {}),
+        });
+      }
+      playChatDoneSound(result.cancelled ? "cancelled" : result.isError ? "error" : "done", "project");
+    } catch (error) {
+      addMessage({ role: "assistant", content: errorMessage(error), agent: project.agent, error: true });
+      playChatDoneSound("error", "project");
+    } finally {
+      setRun(null);
+      setProgress(null);
+      progressRef.current = null;
+      frozenRef.current = { text: 0, act: 0 };
+      lastFrozenIdRef.current = null;
+      setFrozen(frozenRef.current);
+      setPending([]);
+    }
+  }
+
+  // 실행이 끝난 뒤 최신 submit으로 다시 보내기 위해 (끝나기를 기다린 동안 낡은 클로저를 쓰지 않게)
+  const submitRef = useRef(submit);
+  useEffect(() => {
+    submitRef.current = submit;
+  });
+
   return (
     <div ref={bind} className="flex h-full min-h-0 flex-col">
-      <div className="flex flex-wrap items-center gap-2 border-b border-border px-4 py-2">
-        <span className="text-sm font-medium">AI 채팅</span>
-        {isLocal && (
-          <div className="ml-auto flex items-center gap-2">
-            {allowedTools.length > 0 && (
-              <AllowedRules rules={allowedTools} disabled={!!run} onRemove={(rule) => onAllowedToolsChange(allowedTools.filter((r) => r !== rule))} />
-            )}
-            <PermissionToggle value={permissionMode} onChange={changePermissionMode} />
-          </div>
-        )}
-        <div className="flex w-full flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted">
-          {isLocal && (
-            <>
-            <ModelSelect
-              label="작업 모델"
-              testId="main-model"
-              value={mainModel}
-              choices={MAIN_MODEL_CHOICES}
-              onChange={(id) => onModelsChange({ mainModel: id, plannerModel })}
-            />
-            <ModelSelect
-              label="기획 모델"
-              testId="planner-model"
-              value={plannerModel}
-              choices={PLANNER_MODEL_CHOICES}
-              onChange={(id) => onModelsChange({ mainModel, plannerModel: id })}
-            />
-            </>
-          )}
-          <div className="ml-auto">
-            <ZoomControl zoom={zoom} onChange={setZoom} label="채팅 확대·축소" testId="chat-zoom" />
-          </div>
-        </div>
-      </div>
-
-      <div className="min-h-0 flex-1 overflow-y-auto p-4" data-testid="chat-scroll">
+      <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto p-4" data-testid="chat-scroll">
         <div className="space-y-3" style={{ zoom: zoom / 100 }} data-testid="chat-zoomed" data-zoom-content>
-        {messages.length === 0 && !run && (
-          <p className="pt-8 text-center text-sm text-muted">
-            {agentName}에게 요청해 보세요.
-            <br />
-            {`프로젝트 폴더에서 실행됩니다. 권한: ${PERMISSION_LABELS[permissionMode]} — ${PERMISSION_HINTS[permissionMode]}`}
-          </p>
+        {target && (
+          <TeamThreadView
+            role={target}
+            thread={thread}
+            live={targetLive}
+            focusMessage={focusMessage}
+            onOpenFile={onOpenFile}
+            onHandOver={(text) => {
+              setTarget(null);
+              void submit(text);
+            }}
+          />
         )}
-        {messages.map((m) => (
-          <MessageBubble key={m.id} message={m} />
-        ))}
-        {run && progress && (
-          <div className="flex justify-start">
-            <div className="w-full max-w-[92%] rounded-2xl border border-border bg-background px-3.5 py-2 text-sm">
-              <div className="mb-1 flex items-center gap-1.5 text-xs font-medium text-muted">
-                <Loader2 className="size-3 animate-spin" aria-hidden />
-                {pending.length ? `${agentName}가 응답을 기다립니다` : `${agentName} 작업 중…`}
+          <div className={target ? "hidden" : "space-y-3"} data-testid="lead-thread">
+          {messages.length === 0 && !run && (
+            <p className="pt-8 text-center text-sm text-muted">
+              {agentName}에게 요청해 보세요.
+              <br />
+              {`프로젝트 폴더에서 실행됩니다. 권한: ${PERMISSION_LABELS[permissionMode]} — ${PERMISSION_HINTS[permissionMode]}`}
+            </p>
+          )}
+          {hiddenStart > 0 && <ShowOlderButton count={hiddenStart} onExpand={() => setOpenedFor(project.id)} testId="chat-show-older" />}
+          {(hiddenStart > 0 ? messages.slice(hiddenStart) : messages).map((m) => (
+            <Fragment key={m.id}>
+              {m.trimmedBefore && <p className="text-center text-[11px] text-muted" data-testid="trimmed-note">이전 대화는 요약되었습니다</p>}
+              <MessageBubble
+                message={m}
+                onOpenThread={openThread}
+              />
+            </Fragment>
+          ))}
+          {run && progress && (
+            <div className="flex justify-start">
+              <div className="w-full max-w-[92%] rounded-2xl border border-border bg-background px-3.5 py-2 text-sm">
+                <div className="mb-1 flex items-center gap-1.5 text-xs font-medium text-muted">
+                  <Loader2 className="size-3 animate-spin" aria-hidden />
+                  {pending.length ? `${agentName}가 응답을 기다립니다` : `${agentName} 작업 중…`}
+                </div>
+                {progress.text.length > frozen.text && <Markdown text={stripPlanTags(stripRoleTags(extractLearned(progress.text.slice(frozen.text), 3, true).text, true), true)} />}
               </div>
-              <ActivityList items={progress.activity} />
-              {progress.text && <Markdown text={extractLearned(progress.text, 3, true).text} />}
             </div>
+          )}
           </div>
-        )}
         {pending.some((p) => !needsUserAnswer(p.request.toolName)) && (
           <div className="flex justify-end">
             <button
@@ -347,9 +620,15 @@ export function ChatPanel({ project, backend, onPermissionModeChange, onAllowedT
           </div>
         )}
         {pending.map((item) => (
-          <PermissionPrompt key={item.request.requestId} agentName={agentName} request={item.request} onDecide={(d) => decide(item, d)} />
+          <div key={item.request.requestId}>
+            {item.request.byRole && (
+              <p className="mb-1 text-xs font-medium text-orange-600" data-testid="permission-by">
+                {item.request.byRole} 담당의 요청
+              </p>
+            )}
+            <PermissionPrompt agentName={agentName} request={item.request} onDecide={(d) => decide(item, d)} />
+          </div>
         ))}
-        <div ref={bottomRef} />
         </div>
       </div>
 
@@ -404,10 +683,16 @@ export function ChatPanel({ project, backend, onPermissionModeChange, onAllowedT
         </ul>
       )}
 
+      {target && run && (
+        <p className="border-t border-border px-4 pt-2 text-xs text-muted" data-testid="team-busy">
+          팀이 작업 중입니다 — 끝나면 보낼 수 있습니다
+        </p>
+      )}
+
       <form
         onSubmit={(e) => {
           e.preventDefault();
-          submit();
+          void submit();
         }}
         className={`flex items-end gap-2 p-3 ${attachments.length > 0 || attachError || slashMatches.length > 0 ? "" : "border-t border-border"}`}
       >
@@ -426,7 +711,7 @@ export function ChatPanel({ project, backend, onPermissionModeChange, onAllowedT
         <button
           type="button"
           onClick={() => fileInputRef.current?.click()}
-          disabled={!!blockedReason || !!run || attachments.length >= MAX_ATTACHMENTS}
+          disabled={!!blockedReason || !!run || !!target || attachments.length >= MAX_ATTACHMENTS}
           aria-label="이미지 첨부"
           title="이미지 첨부 (붙여넣기도 가능)"
           className="rounded-lg border border-border p-2.5 text-muted hover:bg-background hover:text-foreground disabled:opacity-40"
@@ -454,17 +739,17 @@ export function ChatPanel({ project, backend, onPermissionModeChange, onAllowedT
             // 한글 IME 조합 중 Enter는 무시 (중복 전송 방지)
             if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
               e.preventDefault();
-              submit();
+              void submit();
             }
           }}
           rows={1}
           disabled={!!blockedReason}
-          placeholder="메시지 입력 (Enter 전송, Shift+Enter 줄바꿈)"
+          placeholder={target ? `${target}에게 말하기 (Enter 전송, Shift+Enter 줄바꿈)` : "메시지 입력 (Enter 전송, Shift+Enter 줄바꿈)"}
           aria-label="메시지 입력"
           data-testid="chat-input"
           className="min-h-10 flex-1 resize-none overflow-y-hidden rounded-lg border border-border bg-background px-3 py-2 text-sm leading-5 outline-none focus:border-accent disabled:opacity-50"
         />
-        {run ? (
+        {run && !input.trim() ? (
           <button
             type="button"
             onClick={() => run.cancel()}
@@ -481,7 +766,7 @@ export function ChatPanel({ project, backend, onPermissionModeChange, onAllowedT
             disabled={(!input.trim() && !attachments.length) || !!blockedReason}
             aria-label="전송"
             data-testid="chat-send"
-            className="rounded-lg bg-accent p-2.5 text-white disabled:opacity-40 dark:text-zinc-950"
+            className="rounded-lg border border-transparent bg-accent p-2.5 text-white disabled:opacity-40 dark:text-zinc-950"
           >
             <SendHorizontal className="size-4" />
           </button>
@@ -527,106 +812,31 @@ function useAutoGrow(ref: React.RefObject<HTMLTextAreaElement | null>, value: st
   }, [ref, value]);
 }
 
-/** 권한 선택: 변경 전 확인 / 자동 승인. 실행 중에도 바꿀 수 있다. */
-function PermissionToggle({ value, onChange }: { value: PermissionMode; onChange: (mode: PermissionMode) => void }) {
-  const legacy = !PERMISSION_CHOICES.includes(value);
-  return (
-    <div role="radiogroup" aria-label="에이전트 권한" className="inline-flex rounded-md border border-border p-0.5 text-xs" data-testid="permission-toggle">
-      {PERMISSION_CHOICES.map((mode) => {
-        const active = value === mode;
-        return (
-          <button
-            key={mode}
-            role="radio"
-            aria-checked={active}
-            onClick={() => !active && onChange(mode)}
-            title={PERMISSION_HINTS[mode]}
-            className={`rounded px-2 py-0.5 transition-colors ${
-              active ? (mode === "auto" ? "bg-amber-500 text-white dark:bg-amber-400 dark:text-zinc-950" : "bg-accent text-white dark:text-zinc-950") : "text-muted hover:text-foreground"
-            }`}
-          >
-            {PERMISSION_LABELS[mode]}
-          </button>
-        );
-      })}
-      {legacy && (
-        <span className="px-2 py-0.5 text-muted" title={PERMISSION_HINTS[value]}>
-          현재: {PERMISSION_LABELS[value]}
-        </span>
-      )}
-    </div>
-  );
-}
-
-/** 모델 선택 (프로젝트별 저장, 다음 요청부터 적용) */
-function ModelSelect<T extends string>({
-  label,
-  testId,
-  value,
-  choices,
-  onChange,
-}: {
-  label: string;
-  testId: string;
-  value: T;
-  choices: ModelChoice<T>[];
-  onChange: (id: T) => void;
-}) {
-  const current = choices.find((c) => c.id === value);
-  return (
-    <label className="inline-flex items-center gap-1.5" title={current?.hint}>
-      {label}
-      <select
-        value={value}
-        onChange={(e) => onChange(e.target.value as T)}
-        data-testid={testId}
-        className="rounded-md border border-border bg-background px-1.5 py-0.5 text-xs text-foreground outline-none focus:border-accent"
-      >
-        {choices.map((c) => (
-          <option key={c.id} value={c.id} title={c.hint}>
-            {c.label}
-          </option>
-        ))}
-      </select>
-    </label>
-  );
-}
-
-/** "항상 허용"한 규칙 목록 (프로젝트별) */
-function AllowedRules({ rules, disabled, onRemove }: { rules: string[]; disabled: boolean; onRemove: (rule: string) => void }) {
-  return (
-    <details className="relative text-xs">
-      <summary className="inline-flex cursor-pointer list-none items-center gap-1 rounded border border-border px-1.5 py-0.5 text-muted [&::-webkit-details-marker]:hidden">
-        <ShieldCheck className="size-3.5" aria-hidden />
-        항상 허용 {rules.length}
-      </summary>
-      <ul className="absolute right-0 z-20 mt-1 w-72 space-y-1 rounded-lg border border-border bg-surface p-2 shadow-lg" aria-label="항상 허용 규칙">
-        {rules.map((rule) => (
-          <li key={rule} className="flex items-center gap-2">
-            <span className="min-w-0 flex-1 truncate font-mono" title={rule}>
-              {rule}
-            </span>
-            <button onClick={() => onRemove(rule)} disabled={disabled} aria-label={`${rule} 허용 해제`} className="rounded p-0.5 text-muted hover:text-red-600 disabled:opacity-40">
-              <X className="size-3.5" />
-            </button>
-          </li>
-        ))}
-      </ul>
-    </details>
-  );
-}
-
 /**
  * 대화 한 칸. memo로 감싸 입력창에 글자를 칠 때마다 지난 답변(마크다운 파싱)을 전부 다시 그리지 않게 한다 —
  * 대화가 길수록 입력이 굼떠지던 원인이었다.
  */
-const MessageBubble = memo(function MessageBubble({ message: m }: { message: ChatMessage }) {
+interface BubbleProps {
+  message: ChatMessage;
+  onOpenThread: (role: string, messageId?: string) => void;
+}
+
+const MessageBubble = memo(function MessageBubble({ message: m, onOpenThread }: BubbleProps) {
   const isUser = m.role === "user";
-  // 이번 응답에서 TODO.md·기능명세서.md를 고쳤으면 표시한다
+  const { content } = m;
+  const parsed = useMemo(() => ({ text: content && !isUser ? stripPlanTags(content) : "" }), [content, isUser]);
+  // 이번 응답에서 작업현황.md를 고쳤으면 표시한다
   const docs = isUser ? [] : docUpdates(m.activity);
   const statsText = isUser ? "" : formatRunStats(m.stats);
+  const statsTitle = [
+    m.stats?.model,
+    "걸린 시간",
+    m.stats?.costUsd !== undefined ? `약 ${formatCost(m.stats.costUsd)} (API 요금 기준 추정, 구독이면 실제 청구액이 아닙니다)` : "",
+    m.stats?.sessionPct !== undefined ? sessionPctTip(m.stats.costUsd) : "",
+  ].filter(Boolean).join(" · ");
   return (
-    <div className={`flex ${isUser ? "justify-end" : "justify-start"}`}>
+    // content-visibility:auto — 화면 밖 메시지는 배치·그리기를 건너뛴다 (긴 대화에서 창 크기 변경이 느려지지 않게). 한 번 그린 높이는 기억한다
+    <div className={`flex [contain-intrinsic-size:auto_120px] [content-visibility:auto] ${isUser ? "justify-end" : "justify-start"}`}>
       <div
         className={`rounded-2xl px-3.5 py-2 text-sm ${
           isUser
@@ -645,8 +855,7 @@ const MessageBubble = memo(function MessageBubble({ message: m }: { message: Cha
             ))}
           </div>
         )}
-        {m.activity && <ActivityList items={m.activity} />}
-        {m.content && (isUser ? m.content : <Markdown text={m.content} />)}
+        {m.content && (isUser ? m.content : <Markdown text={parsed.text} />)}
         {docs.length > 0 && (
           <p className="mt-2 inline-flex items-center gap-1 rounded-full bg-accent-soft px-2 py-0.5 text-[11px] text-accent" data-testid="doc-updates">
             <FileText className="size-3" aria-hidden />
@@ -658,8 +867,9 @@ const MessageBubble = memo(function MessageBubble({ message: m }: { message: Cha
             ※ {note}
           </p>
         ))}
+        <TeamSummaryLines team={m.team} links={m.teamLinks} onOpen={onOpenThread} />
         {statsText && (
-          <p className="mt-1.5 text-[11px] text-muted" data-testid="run-stats" title="걸린 시간 · API 요금 기준 추정 비용 (구독이면 실제 청구액이 아닙니다)">
+          <p className="mt-1.5 text-[11px] text-muted" data-testid="run-stats" title={statsTitle}>
             {statsText}
           </p>
         )}

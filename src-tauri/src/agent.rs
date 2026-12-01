@@ -9,6 +9,7 @@ use crate::workspace::registered_root;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -45,6 +46,8 @@ pub struct AgentRuns {
     /// 원격 실행: run_id → (hostId, 원격 프로세스 PID — 원격이 첫 줄로 알려 준다)
     remote: Mutex<HashMap<String, (String, Arc<Mutex<Option<u32>>>)>>,
     stdins: Mutex<HashMap<String, SharedStdin>>,
+    /// run_id → 실행 중에 사용자가 보내 아직 답(result)을 못 받은 메시지 수 (표준 입력을 닫는 시점 판단용)
+    inputs: Mutex<HashMap<String, Arc<AtomicUsize>>>,
     cancelled: Mutex<HashSet<String>>,
 }
 
@@ -69,15 +72,18 @@ pub struct AgentRunRequest {
     /// "항상 허용"한 규칙 (예: "Bash(npm run build *)", "Edit")
     #[serde(default)]
     allowed_tools: Vec<String>,
-    /// 실제 작업을 하는 메인 모델 (haiku · sonnet · opus). 없으면 sonnet
+    /// 총괄(메인) 모델 (sonnet · opus · fable, 팀원에게 말을 전달하는 턴만 haiku). 없으면 opus
     #[serde(default)]
-    main_model: Option<String>,
-    /// 기획(planner)을 맡는 모델 (opus · fable). 없으면 opus
-    #[serde(default)]
-    planner_model: Option<String>,
+    lead_model: Option<String>,
     /// 첨부 이미지 (base64)
     #[serde(default)]
     images: Vec<ImageInput>,
+    /// 이 프로젝트에서 켠 보관함 스킬 이름 (실행 때 `--plugin-dir`로 불러온다)
+    #[serde(default)]
+    enabled_skills: Vec<String>,
+    /// 프로젝트 ID — 로컬 실행에서 이 프로젝트의 개인 메모 폴더를 AI에게 열어 주는 데 쓴다 (원격 실행에서는 쓰지 않는다)
+    #[serde(default)]
+    project_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -245,17 +251,14 @@ fn is_safe_rule(rule: &str) -> bool {
     name_ok && (rest.is_empty() || (rest.starts_with('(') && rest.ends_with(')') && rest.len() > 2))
 }
 
-// ── 역할 분담: 메인 모델(기본 Sonnet) + Planner 서브에이전트(기본 Opus) ──
-// 메인 에이전트는 일반 개발·수정·테스트·문서 갱신을 맡고,
-// 새 기능 기획이나 복잡한 아키텍처 결정이 필요할 때만 planner를 부른다 (토큰 절약).
-// planner는 읽기 도구만 가진다 — 코드를 수정할 수 없다. 두 모델은 사용자가 프로젝트별로 고른다.
+// ── 역할 분담: 총괄(메인 모델, 기본 Opus) + 팀원 2종(member·reviewer, Sonnet) ──
+// 총괄이 요청 크기를 보고 직접 처리하거나 팀을 짠다. 팀원의 역할 이름·임무는 총괄이 호출할 때 프롬프트 첫 줄(`역할: …`)에 쓰고,
+// 앱이 정의하는 것은 권한 등급 두 가지뿐이다: member(수정 가능)·reviewer(읽기 전용). 둘 다 `Agent` 도구가 없어 팀원이 또 팀원을 부를 수 없다.
+// (역할 만드는 방식·팀 구성 기준은 src/lib/memory-prompt.ts의 AGENT_ROLES_RULES)
 
-/// 메인 모델 선택지 (Claude Code 별칭)
-const MAIN_MODELS: [&str; 3] = ["haiku", "sonnet", "opus"];
-const DEFAULT_MAIN_MODEL: &str = "sonnet";
-/// 기획(planner) 모델 선택지
-const PLANNER_MODELS: [&str; 2] = ["opus", "fable"];
-const DEFAULT_PLANNER_MODEL: &str = "opus";
+/// 총괄 모델 선택지 (Claude Code 별칭). haiku는 화면에서 고르지 않고 팀원에게 말을 전달하는 턴에만 쓴다
+const LEAD_MODELS: [&str; 4] = ["haiku", "sonnet", "opus", "fable"];
+const DEFAULT_LEAD_MODEL: &str = "opus";
 
 fn pick_model<'a>(choice: &'a Option<String>, allowed: &[&str], default: &'a str) -> Result<&'a str, String> {
     match choice.as_deref() {
@@ -265,42 +268,67 @@ fn pick_model<'a>(choice: &'a Option<String>, allowed: &[&str], default: &'a str
     }
 }
 
-/// planner 정의 (Claude Code --agents 형식). description은 메인 에이전트가 호출 여부를 판단하는 기준이다.
-/// (__PLANNER_MODEL__ 자리에 선택한 기획 모델이 들어간다)
+/// 팀원 정의 (Claude Code --agents 형식). description은 총괄이 부를 때의 기준이다.
 const AGENTS_JSON: &str = r#"{
-  "planner": {
-    "description": "고성능 모델 기반 설계 전용. 새로운 기능 기획이나 여러 모듈에 걸친 복잡한 아키텍처 결정이 필요할 때만 한 번 호출한다. 버그 수정, 작은 변경, 테스트, TODO.md·기능명세서.md 같은 문서 갱신에는 호출하지 않는다. 코드를 수정하지 않는다.",
-    "prompt": "당신은 설계 전용 Planner입니다. 코드를 수정하지 않습니다(읽기 도구만 사용).\n- 먼저 메인 에이전트가 넘긴 맥락을 읽고, TODO.md·기능명세서.md가 있으면 현재 구현과 남은 작업을 확인합니다.\n- 새 기능이나 여러 모듈에 걸친 변경을 기획할 때는 맥락만 믿지 말고, 영향받는 모듈과 비슷한 기존 구현을 Glob·Grep으로 직접 찾아 읽어 기존 구조·규칙에 맞춥니다. 필요하면 프로젝트 전체 구조를 훑어도 됩니다. 단, 생성물·node_modules·빌드 산출물·대용량 파일은 읽지 않고 같은 파일을 되풀이해 읽지 않습니다.\n- 출력(한국어, 간결하게):\n  1. 목표와 범위(포함/제외)\n  2. 핵심 설계 결정 — 근거와 검토한 대안 1~2개\n  3. 작업 단계 — 파일 단위, 구현 순서대로\n  4. 위험·확인할 점\n  5. TODO.md·기능명세서.md에 반영할 항목 제안(직접 수정하지 않음) — TODO 항목마다 한 줄 요약, `완료 기준`(사용자가 확인할 수 있는 동작), `범위·결정`(정한 방식·건드릴 파일·하지 않을 것)을 모두 포함하세요. 다른 모델이 그 항목만 보고 작업하므로 열린 결정을 남기지 말고 당신이 정해 적습니다.\n- 기존 구조를 유지하는 가장 단순한 설계를 우선하고, 전체 분량은 짧게 유지합니다.",
-    "tools": ["Read", "Glob", "Grep"],
-    "model": "__PLANNER_MODEL__"
+  "member": {
+    "description": "A teammate the lead creates and names as needed (editable). Takes the role written as `Role: <name>` on the first line of the call prompt, reads and edits files, and runs commands and tests. Use for work split by area (development, design, sound, docs, etc.).",
+    "prompt": "You are a teammate created by the lead. The `Role: <name>` on the first line of the call prompt is your role; perform only the task and rules below it.\n- Edit only the files you were given and no others. Do not touch 작업현황.md or git (commit/push).\n- Do not do exploration, full checks or builds unrelated to the task; verify only what you changed.\n- Do not ask the user directly. Put anything needing a decision in your report.\n- When done, report to the lead concisely in English with only what the lead needs: changed files, results (checks run and pass/fail), failures, remaining problems, and suggested content for 작업현황.md (do not edit it yourself). No step-by-step narration.\n- Exception: if the prompt says the user is speaking to you directly, answer in the user's language (Korean).",
+    "tools": ["Read", "Glob", "Grep", "Edit", "MultiEdit", "Write", "Bash", "PowerShell"],
+    "model": "sonnet"
+  },
+  "reviewer": {
+    "description": "A read-only teammate the lead creates and names as needed. Takes the role written as `Role: <name>` on the first line of the call prompt and only checks, investigates and verifies (cannot edit files). Use to confirm behavior against the completion criteria after code changes.",
+    "prompt": "You are a verification/investigation teammate created by the lead. The `Role: <name>` on the first line of the call prompt is your role; check only as the task and completion criteria below it say.\n- Do not modify files (you have no edit tools). Do not touch 작업현황.md or git.\n- Actually verify the given completion criteria (run commands/tests if needed, only for what changed; no full checks or builds). Never pass something on a guess.\n- Do not ask the user directly.\n- When done, report to the lead concisely in English with only what the lead needs: pass/fail with evidence, where it deviates if it fails (file, line), remaining problems, and whether the developer's suggested 작업현황 update matches the real implementation. No step-by-step narration.\n- Exception: if the prompt says the user is speaking to you directly, answer in the user's language (Korean).",
+    "tools": ["Read", "Glob", "Grep", "Bash", "PowerShell"],
+    "model": "sonnet"
   }
 }"#;
 
-fn agents_json(planner_model: &str) -> String {
-    AGENTS_JSON.replace("__PLANNER_MODEL__", planner_model)
+/// 팀원이 또 팀원을 부르지 못하게 막는 서브 타입. general-purpose와 claude는 `Agent` 도구를 가진다(Explore·Plan·web-fetch·statusline-setup은 없음).
+/// 타입 없이 `Agent`를 부르면 general-purpose로 가서 거부된다. (한 인자에 쉼표로 잇는다)
+/// 긴 대화가 컨텍스트 창의 이 비율(%)에서 자동 요약되게 하는 `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` 값 (프로젝트 작업 에이전트 전용)
+pub(crate) const AUTOCOMPACT_PCT: &str = "50";
+const DISALLOWED_AGENTS: &str = "Agent(general-purpose),Agent(claude)";
+
+fn agents_json() -> &'static str {
+    AGENTS_JSON
 }
 
-/// planner 정의 파일 경로 (앱 데이터 폴더). 내용이 바뀔 때만 다시 쓴다.
-fn agents_file(app: &AppHandle, planner_model: &str) -> Option<PathBuf> {
+/// 팀원 정의 파일 경로 (앱 데이터 폴더). 내용이 바뀔 때만 다시 쓰고, 옛 모델별 파일(aiworkspace-agents-*.json)은 지운다.
+fn agents_file(app: &AppHandle) -> Option<PathBuf> {
     let dir = crate::memory::export_path(app).ok()?.parent()?.parent()?.join("agents");
-    let path = dir.join(format!("aiworkspace-agents-{planner_model}.json"));
-    let json = agents_json(planner_model);
+    let path = dir.join(AGENTS_FILE_NAME);
+    let json = agents_json();
     if std::fs::read_to_string(&path).map_or(true, |old| old != json) {
         std::fs::create_dir_all(&dir).ok()?;
         std::fs::write(&path, json).ok()?;
     }
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with("aiworkspace-agents-") && name.ends_with(".json") {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
     Some(path)
 }
 
+const AGENTS_FILE_NAME: &str = "aiworkspace-agents.json";
+
 /// memory_file: 공통 메모리 파일 (있으면 시스템 프롬프트에 덧붙여 에이전트가 항상 참고하게 한다)
-/// agents_file: planner 서브에이전트 정의 파일
+/// agents_file: 팀원(member·reviewer) 정의 파일
+/// 사용자 개인 메모 파일 위치를 알리는 한 줄 (메모 폴더 경로 → 메모 파일 경로)
+fn memo_prompt_line(dir: &Path) -> String {
+    format!("사용자 메모 파일: {} — 사용자가 메모를 언급하면 이 파일을 읽고 고칩니다.", dir.join(crate::memo::MEMO_FILE).to_string_lossy())
+}
+
 fn build_args(agent: &str, req: &AgentRunRequest, memory_file: Option<&Path>, agents_file: Option<&Path>) -> Result<Vec<String>, String> {
     match agent {
         "claude-code" => {
             if !PERMISSION_MODES.contains(&req.permission_mode.as_str()) {
                 return Err("INVALID_PERMISSION_MODE".into());
             }
-            pick_model(&req.planner_model, &PLANNER_MODELS, DEFAULT_PLANNER_MODEL)?;
             validate_images(&req.images)?;
             let mut args: Vec<String> = [
                 "-p",
@@ -319,7 +347,10 @@ fn build_args(agent: &str, req: &AgentRunRequest, memory_file: Option<&Path>, ag
             .collect();
             args.push(req.permission_mode.clone());
             args.push("--model".into());
-            args.push(pick_model(&req.main_model, &MAIN_MODELS, DEFAULT_MAIN_MODEL)?.into());
+            args.push(pick_model(&req.lead_model, &LEAD_MODELS, DEFAULT_LEAD_MODEL)?.into());
+            // 팀원이 또 팀원을 부르지 못하게 막는다(한 인자, 쉼표로 이음). 가변 인자 옵션이지만 뒤에 다른 옵션이 이어지므로 여기서 끝난다
+            args.push("--disallowedTools".into());
+            args.push(DISALLOWED_AGENTS.into());
             if let Some(file) = agents_file {
                 args.push("--agents".into());
                 args.push(file.to_string_lossy().to_string());
@@ -382,6 +413,101 @@ pub(crate) fn user_message(prompt: &str, images: &[ImageInput]) -> String {
     serde_json::json!({ "type": "user", "message": { "role": "user", "content": content } }).to_string()
 }
 
+/// 세션별로 "마지막으로 Claude에게 전달된 지침 본문"을 기억하는 최대 개수
+const MAX_BASELINES: usize = 20;
+static BASELINE_LOCK: Mutex<()> = Mutex::new(());
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub(crate) struct Baseline {
+    pub sid: String,
+    pub text: String,
+}
+
+fn instruction_lines(text: &str) -> Vec<&str> {
+    text.lines().map(|l| l.trim_end()).filter(|l| !l.trim().is_empty()).collect()
+}
+
+/// 처음(마지막) 받은 지침 old와 지금 지침 new를 줄 단위 집합으로 비교해, 바뀐 줄이 있으면 사용자 메시지 앞에 붙일 블록을 만든다.
+/// 같으면 None. 위치만 바뀐 줄·빈 줄은 무시한다.
+pub(crate) fn instructions_update_block(old: &str, new: &str) -> Option<String> {
+    let old_lines = instruction_lines(old);
+    let new_lines = instruction_lines(new);
+    let old_set: HashSet<&str> = old_lines.iter().copied().collect();
+    let new_set: HashSet<&str> = new_lines.iter().copied().collect();
+    let mut seen = HashSet::new();
+    let mut out: Vec<String> = Vec::new();
+    for l in &new_lines {
+        if !old_set.contains(l) && seen.insert(*l) {
+            out.push(format!("+ {l}"));
+        }
+    }
+    for l in &old_lines {
+        if !new_set.contains(l) && seen.insert(*l) {
+            out.push(format!("- {l}"));
+        }
+    }
+    if out.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "<aiws-instructions-update>\n처음 받은 시스템 지침 이후 아래처럼 바뀌었습니다. 지금부터 바뀐 지침을 따르세요(+ 추가, - 삭제).\n{}\n</aiws-instructions-update>\n\n",
+        out.join("\n")
+    ))
+}
+
+/// 기준 목록에 세션 기준을 넣는다(같은 세션이면 갱신하며 맨 뒤로). 최근 max개만 유지한다.
+pub(crate) fn baseline_put(entries: &mut Vec<Baseline>, sid: &str, text: &str, max: usize) {
+    entries.retain(|e| e.sid != sid);
+    entries.push(Baseline { sid: sid.to_string(), text: text.to_string() });
+    if entries.len() > max {
+        let drop = entries.len() - max;
+        entries.drain(..drop);
+    }
+}
+
+fn baseline_path(app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = crate::memory::export_path(app)?.parent().map(Path::to_path_buf).ok_or("INVALID_PATH")?;
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir.join("instructions-baseline.json"))
+}
+
+fn baseline_load(app: &AppHandle) -> Vec<Baseline> {
+    baseline_path(app)
+        .ok()
+        .and_then(|p| fs::read_to_string(p).ok())
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn baseline_get(app: &AppHandle, sid: &str) -> Option<String> {
+    let _g = BASELINE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    baseline_load(app).into_iter().find(|e| e.sid == sid).map(|e| e.text)
+}
+
+fn baseline_save(app: &AppHandle, sids: &[&str], text: &str) {
+    let _g = BASELINE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(path) = baseline_path(app) else { return };
+    let mut entries = baseline_load(app);
+    for sid in sids {
+        baseline_put(&mut entries, sid, text, MAX_BASELINES);
+    }
+    if let Ok(json) = serde_json::to_string(&entries) {
+        let tmp = path.with_extension("json.tmp");
+        if fs::write(&tmp, json).is_ok() {
+            let _ = fs::rename(&tmp, &path);
+        }
+    }
+}
+
+/// 실행 결과 줄에서 session_id를 뽑는다
+fn session_id_of(text: &str) -> Option<String> {
+    if !text.contains("session_id") {
+        return None;
+    }
+    let v: Value = serde_json::from_str(text).ok()?;
+    v["session_id"].as_str().filter(|s| is_safe_session_id(s)).map(str::to_string)
+}
+
 fn write_line(stdin: &SharedStdin, line: &str) -> Result<(), String> {
     let mut guard = stdin.lock().unwrap();
     let pipe = guard.as_mut().ok_or("RUN_INPUT_CLOSED")?;
@@ -412,6 +538,8 @@ pub(crate) fn kill_tree(pid: u32) {
 struct StdinGate {
     running_tasks: bool,
     result_seen: bool,
+    /// 실행 중에 보낸 사용자 메시지 중 아직 result로 이어지지 않은 수 (agent_send가 올린다)
+    pending: Arc<AtomicUsize>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -428,7 +556,9 @@ impl StdinGate {
         match event["type"].as_str() {
             Some("result") => {
                 self.result_seen = true;
-                if self.running_tasks { GateAction::None } else { GateAction::Close }
+                // 실행 중에 보낸 메시지가 있었다면 그 답이 이 result 뒤에 이어질 수 있다(앞 턴에 합쳐졌다면 이어지지 않는다) — 바로 닫지 않고 잠시 기다린다
+                let had_input = self.pending.swap(0, Ordering::SeqCst) > 0;
+                if self.running_tasks { GateAction::None } else if had_input { GateAction::CloseIfIdle } else { GateAction::Close }
             }
             Some("system") if event["subtype"] == "background_tasks_changed" => {
                 self.running_tasks = event["tasks"].as_array().is_some_and(|t| !t.is_empty());
@@ -449,9 +579,11 @@ fn spawn_reader<R: std::io::Read + Send + 'static>(
     stderr: bool,
     close_on_result: Option<SharedStdin>,
     remote_pid: Option<Arc<Mutex<Option<u32>>>>,
+    sid_sink: Option<Arc<Mutex<Option<String>>>>,
+    pending_inputs: Option<Arc<AtomicUsize>>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
-        let mut gate = StdinGate::default();
+        let mut gate = StdinGate { pending: pending_inputs.unwrap_or_default(), ..StdinGate::default() };
         let activity = Arc::new(AtomicUsize::new(0));
         for line in BufReader::new(reader).split(b'\n').map_while(Result::ok) {
             let text = String::from_utf8_lossy(&line).trim_end_matches('\r').to_string();
@@ -465,6 +597,12 @@ fn spawn_reader<R: std::io::Read + Send + 'static>(
                 }
             }
             activity.fetch_add(1, Ordering::Relaxed);
+            if let Some(sink) = &sid_sink {
+                let mut g = sink.lock().unwrap();
+                if g.is_none() {
+                    *g = session_id_of(&text);
+                }
+            }
             if let Some(stdin) = &close_on_result {
                 match serde_json::from_str::<Value>(&text).map(|v| gate.on_event(&v)) {
                     Ok(GateAction::Close) => {
@@ -500,18 +638,33 @@ pub async fn agent_run(
     on_event: Channel<AgentEvent>,
 ) -> Result<AgentExit, String> {
     let spec = AGENTS.iter().find(|a| a.id == request.agent).ok_or("AGENT_NOT_SUPPORTED")?;
-    let planner_model = pick_model(&request.planner_model, &PLANNER_MODELS, DEFAULT_PLANNER_MODEL)?;
     let remote = crate::remote::ops::resolve(&app, &request.root).await?;
     let remote_pid: Option<Arc<Mutex<Option<u32>>>> = remote.as_ref().map(|_| Arc::new(Mutex::new(None)));
+    let mut temp_skills: Option<PathBuf> = None;
+    let mut memo_line: Option<String> = None;
+    let mut remote_skills: Option<String> = None;
+    // 이 실행에서 Claude에게 넘기는 지침 본문 (--resume은 처음 지침만 쓰므로 바뀐 줄을 사용자 메시지에 붙이는 데 쓴다)
+    let instructions_body: String;
 
     let mut child: Child = if let Some(remote) = &remote {
         // 원격 프로젝트: 지침 파일을 원격에 올리고, 이 PC에서 ssh를 띄워 원격 claude의 표준 입출력을 그대로 잇는다
         let memory = crate::memory::export_path(&app).ok().and_then(|p| std::fs::read_to_string(p).ok());
-        let planner_json = (format!("aiworkspace-agents-{planner_model}.json"), agents_json(planner_model));
-        let (memory_path, agents_path, remote_home) = crate::remote::agent::upload_support_files(&app, remote, memory, Some(planner_json)).await?;
+        let memory_name = "AIWORKSPACE_MEMORY.md";
+        instructions_body = memory.clone().unwrap_or_default();
+        let agents_upload = (AGENTS_FILE_NAME.to_string(), agents_json().to_string());
+        let (memory_path, agents_path, remote_home) = crate::remote::agent::upload_support_files_named(&app, remote, memory, &memory_name, Some(agents_upload)).await?;
         let mut args = build_args(spec.id, &request, memory_path.as_deref().map(Path::new), agents_path.as_deref().map(Path::new))?;
         // 원격 PC 사용자의 전역 지침(~/.claude/CLAUDE.md)은 읽지 않는다 — 공통 메모리는 항상 이 PC의 것만 쓴다.
         // (--setting-sources만으로는 전역 CLAUDE.md가 막히지 않아 claudeMdExcludes를 함께 쓴다. 프로젝트 폴더의 CLAUDE.md는 그대로 읽힌다)
+        if !request.enabled_skills.is_empty() {
+            let run_plugin = crate::skills::make_run_plugin(&app, &request.run_id, &request.enabled_skills)?;
+            let files = crate::skills::read_tree(&run_plugin);
+            let _ = fs::remove_dir_all(&run_plugin);
+            let dir = crate::remote::agent::upload_skills_dir(&app, remote, &request.run_id, &files?).await?;
+            remote_skills = Some(dir.clone());
+            let at = args.iter().position(|a| a == "--allowedTools").unwrap_or(args.len());
+            args.splice(at..at, ["--plugin-dir".to_string(), dir]);
+        }
         let at = args.iter().position(|a| a == "--allowedTools").unwrap_or(args.len());
         args.splice(
             at..at,
@@ -537,15 +690,43 @@ pub async fn agent_run(
         let root = registered_root(&app, &request.root)?;
         let exe = find_executable(spec.executables).ok_or("AGENT_NOT_INSTALLED")?;
         let memory_file = crate::memory::export_path(&app).ok().filter(|p| p.is_file());
-        let args = build_args(spec.id, &request, memory_file.as_deref(), agents_file(&app, planner_model).as_deref())?;
+        instructions_body = memory_file.as_ref().and_then(|p| fs::read_to_string(p).ok()).unwrap_or_default();
+        let mut args = build_args(spec.id, &request, memory_file.as_deref(), agents_file(&app).as_deref())?;
+        let mut extra: Vec<String> = Vec::new();
+        // 개인 메모 폴더를 AI가 읽고 고칠 수 있게 연다 (팀원에게도 적용된다). 폴더를 만들지 못하면 메모 없이 실행한다
+        if let Some(dir) = request.project_id.as_deref().and_then(|id| crate::memo::ensure_memo_dir(&app, id).ok()) {
+            memo_line = Some(memo_prompt_line(&dir));
+            extra.extend(["--add-dir".to_string(), dir.to_string_lossy().to_string()]);
+        }
+        if !request.enabled_skills.is_empty() {
+            let dir = crate::skills::make_run_plugin(&app, &request.run_id, &request.enabled_skills)?;
+            extra.extend(["--plugin-dir".to_string(), dir.to_string_lossy().to_string()]);
+            temp_skills = Some(dir);
+        }
+        if !extra.is_empty() {
+            let at = args.iter().position(|a| a == "--allowedTools").unwrap_or(args.len());
+            args.splice(at..at, extra);
+        }
+        // 전역 지침(~/.claude/CLAUDE.md·rules)은 읽지 않는다 — 공통 메모리는 총괄 지침 파일로만 받는다(팀원 토큰 절감). 사용자 설정·훅은 그대로 둔다
+        if let Ok(home) = tauri::Manager::path(&app).home_dir() {
+            let home = home.to_string_lossy().replace('\\', "/");
+            let at = args.iter().position(|a| a == "--allowedTools").unwrap_or(args.len());
+            args.splice(at..at, ["--settings".to_string(), crate::remote::agent::user_instructions_exclude_settings(&home)]);
+        }
         base_command(&exe)
+            .env("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE", AUTOCOMPACT_PCT)
             .args(&args)
             .current_dir(&root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|e| format!("SPAWN_FAILED: {e}"))?
+            .map_err(|e| {
+                if let Some(p) = &temp_skills {
+                    let _ = fs::remove_dir_all(p);
+                }
+                format!("SPAWN_FAILED: {e}")
+            })?
     };
 
     let pid = child.id();
@@ -557,15 +738,33 @@ pub async fn agent_run(
     // 표준 입력은 실행이 끝날 때까지 열어 두고 권한 응답(agent_respond)에 쓴다
     let stdin: SharedStdin = Arc::new(Mutex::new(child.stdin.take()));
     runs.stdins.lock().unwrap().insert(request.run_id.clone(), stdin.clone());
-    if let Err(e) = write_line(&stdin, &user_message(&request.prompt, &request.images)) {
+    let pending_inputs: Arc<AtomicUsize> = Arc::default();
+    runs.inputs.lock().unwrap().insert(request.run_id.clone(), pending_inputs.clone());
+    // 이어서 하는 대화면 처음 받은 지침과 달라진 줄을 이번 메시지 맨 앞에 붙인다 (저장 메시지·말풍선에는 남지 않는다)
+    let resume_sid = request.session_id.as_deref().filter(|s| is_safe_session_id(s)).map(str::to_string);
+    let mut prompt = request.prompt.clone();
+    // 개인 메모 위치는 실행마다 사용자 메시지 맨 앞에 한 줄로 붙인다 (임시 파일·시스템 프롬프트 옵션 조합에 기대지 않는다. 저장 메시지에는 남지 않는다)
+    let memo_prefix = memo_line.map(|l| format!("{l}\n\n")).unwrap_or_default();
+    if let Some(sid) = &resume_sid {
+        if let Some(old) = baseline_get(&app, sid) {
+            if let Some(block) = instructions_update_block(&old, &instructions_body) {
+                prompt = format!("{block}{prompt}");
+            }
+        }
+        baseline_save(&app, &[sid.as_str()], &instructions_body);
+    }
+    prompt = format!("{memo_prefix}{prompt}");
+    let sid_sink: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    if let Err(e) = write_line(&stdin, &user_message(&prompt, &request.images)) {
         kill_tree(pid);
         runs.pids.lock().unwrap().remove(&request.run_id);
         runs.stdins.lock().unwrap().remove(&request.run_id);
+        runs.inputs.lock().unwrap().remove(&request.run_id);
         runs.remote.lock().unwrap().remove(&request.run_id);
         return Err(format!("SPAWN_FAILED: {e}"));
     }
-    let out = spawn_reader(child.stdout.take().unwrap(), on_event.clone(), false, Some(stdin), None);
-    let err = spawn_reader(child.stderr.take().unwrap(), on_event.clone(), true, None, remote_pid.clone());
+    let out = spawn_reader(child.stdout.take().unwrap(), on_event.clone(), false, Some(stdin), None, Some(sid_sink.clone()), Some(pending_inputs));
+    let err = spawn_reader(child.stderr.take().unwrap(), on_event.clone(), true, None, remote_pid.clone(), None, None);
 
     let status = tauri::async_runtime::spawn_blocking(move || {
         let status = child.wait();
@@ -577,8 +776,22 @@ pub async fn agent_run(
     .map_err(|e| e.to_string())?
     .map_err(|e| e.to_string())?;
 
+    if let Some(p) = &temp_skills {
+        let _ = fs::remove_dir_all(p);
+    }
+    if let (Some(remote), Some(dir)) = (&remote, &remote_skills) {
+        crate::remote::agent::remove_skills_dir(remote, dir).await;
+    }
+    // 새 세션(또는 세션 id가 바뀐 이어가기)은 결과에 나온 session_id의 기준을 이번 지침 본문으로 기록한다
+    let observed = sid_sink.lock().unwrap().clone();
+    if let Some(sid) = observed.as_deref() {
+        if resume_sid.as_deref() != Some(sid) {
+            baseline_save(&app, &[sid], &instructions_body);
+        }
+    }
     runs.pids.lock().unwrap().remove(&request.run_id);
     runs.stdins.lock().unwrap().remove(&request.run_id);
+    runs.inputs.lock().unwrap().remove(&request.run_id);
     let remote_entry = runs.remote.lock().unwrap().remove(&request.run_id);
     let cancelled = runs.cancelled.lock().unwrap().remove(&request.run_id);
     if let Some((host_id, sink)) = remote_entry {
@@ -609,6 +822,30 @@ pub fn agent_respond(runs: State<'_, AgentRuns>, run_id: String, message: Value)
     }
     let stdin = runs.stdins.lock().unwrap().get(&run_id).cloned().ok_or("RUN_NOT_FOUND")?;
     write_line(&stdin, &message.to_string())
+}
+
+/// 실행 중인 총괄에게 사용자 메시지를 더 보낸다 (총괄이 팀원을 기다리며 쉬고 있을 때도, 일하는 중에도 — 일하는 중이면 CLI가 줄 세워 두었다가 처리한다).
+/// 표준 입력이 이미 닫혔거나 실행이 끝났으면 RUN_NOT_FOUND / RUN_INPUT_CLOSED — 호출한 쪽이 새 실행으로 보낸다.
+#[tauri::command]
+pub fn agent_send(runs: State<'_, AgentRuns>, run_id: String, text: String) -> Result<(), String> {
+    if text.trim().is_empty() {
+        return Err("EMPTY_MESSAGE".into());
+    }
+    let stdin = runs.stdins.lock().unwrap().get(&run_id).cloned().ok_or("RUN_NOT_FOUND")?;
+    let pending = runs.inputs.lock().unwrap().get(&run_id).cloned();
+    // 쓰기 전에 올려 둔다 — result가 먼저 읽혀 입력이 닫히는 경쟁을 막는다 (쓰기에 실패하면 되돌린다)
+    if let Some(p) = &pending {
+        p.fetch_add(1, Ordering::SeqCst);
+    }
+    let sent = write_line(&stdin, &user_message(&text, &[]));
+    if sent.is_err() {
+        if let Some(p) = &pending {
+            if p.load(Ordering::SeqCst) > 0 {
+                p.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+    }
+    sent
 }
 
 /// 실행 중인 에이전트를 중지한다 (하위 프로세스 포함).
