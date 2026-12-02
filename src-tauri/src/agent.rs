@@ -290,6 +290,21 @@ const AGENTS_JSON: &str = r#"{
 pub(crate) const AUTOCOMPACT_PCT: &str = "50";
 const DISALLOWED_AGENTS: &str = "Agent(general-purpose),Agent(claude)";
 
+/// 설치된 Claude Code 실행 파일 (팀원 작업 확인 훅이 새 Haiku 세션을 띄울 때 쓴다)
+pub(crate) fn claude_executable() -> Option<PathBuf> {
+    AGENTS.first().and_then(|spec| find_executable(spec.executables))
+}
+
+/// 로컬 프로젝트 실행의 `--settings` 값: 전역 지침 제외(claudeMdExcludes)에, exe가 있으면 팀원 작업 확인 훅(SubagentStop)을 더한다.
+/// 훅은 이 PC의 AIWorkspace 실행 파일을 부르므로 원격(SSH) 실행에는 넣지 않는다 (원격 PC에는 실행 파일이 없다).
+pub(crate) fn local_run_settings(home: &str, hook_exe: Option<&Path>) -> String {
+    let mut settings: Value = serde_json::from_str(&crate::remote::agent::user_instructions_exclude_settings(home)).unwrap_or_else(|_| serde_json::json!({}));
+    if let (Some(exe), Some(map)) = (hook_exe, settings.as_object_mut()) {
+        map.insert("hooks".into(), crate::subagent_check::hooks_settings(exe));
+    }
+    settings.to_string()
+}
+
 fn agents_json() -> &'static str {
     AGENTS_JSON
 }
@@ -711,7 +726,9 @@ pub async fn agent_run(
         if let Ok(home) = tauri::Manager::path(&app).home_dir() {
             let home = home.to_string_lossy().replace('\\', "/");
             let at = args.iter().position(|a| a == "--allowedTools").unwrap_or(args.len());
-            args.splice(at..at, ["--settings".to_string(), crate::remote::agent::user_instructions_exclude_settings(&home)]);
+            // 팀원(member)이 끝나면 새 Haiku 세션이 지시대로 했는지 확인한다 (이 실행 파일의 `--subagent-check`)
+            let hook_exe = std::env::current_exe().ok();
+            args.splice(at..at, ["--settings".to_string(), local_run_settings(&home, hook_exe.as_deref())]);
         }
         base_command(&exe)
             .env("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE", AUTOCOMPACT_PCT)
@@ -958,24 +975,32 @@ pub async fn claude_usage_probe(app: AppHandle) -> Option<String> {
     .flatten()
 }
 
-// ── 대화 기록에서 개인 취향 학습 (공통 메모리) ──
+// ── 턴마다 공통 메모리 학습 (Haiku) ──
 
-const ANALYZE_SYSTEM_PROMPT: &str = "You analyze a user's past messages to AI coding agents and extract long-term personal preferences and working style. Output only the lines in the exact format the user requests. Do not use tools. Do not add explanations.";
+const ANALYZE_SYSTEM_PROMPT: &str = "You read one user message to an AI assistant and decide whether it contains feedback to save in the user's common memory. Output only the lines in the exact format requested. Do not use tools. Do not add explanations.";
 const ANALYZE_TIMEOUT: Duration = Duration::from_secs(240);
 const MAX_ANALYZE_PROMPT: usize = 80_000;
 
 /// 분석 전용 실행 인자: 도구 없음, 세션 저장 안 함, 기본 시스템 프롬프트 대신 분석 지시만 사용.
 /// 프롬프트(대화 기록)는 표준 입력으로 넘긴다 — 인자 주입 불가.
-fn analyze_args() -> Vec<String> {
-    ["-p", "--output-format", "text", "--tools", "", "--no-session-persistence", "--model", "sonnet", "--system-prompt", ANALYZE_SYSTEM_PROMPT]
+fn analyze_args(model: &str) -> Vec<String> {
+    ["-p", "--output-format", "text", "--tools", "", "--no-session-persistence", "--model", model, "--system-prompt", ANALYZE_SYSTEM_PROMPT]
         .iter()
         .map(|s| s.to_string())
         .collect()
 }
 
-fn run_analyze(exe: &Path, cwd: &Path, prompt: &str) -> Result<String, String> {
+/// 분석에 쓸 수 있는 모델 (없으면 haiku). 목록 밖의 값은 거부한다
+fn analyze_model(model: Option<&str>) -> Result<&'static str, String> {
+    match model {
+        None | Some("haiku") => Ok("haiku"),
+        Some(_) => Err("INVALID_MODEL".into()),
+    }
+}
+
+fn run_analyze(exe: &Path, cwd: &Path, prompt: &str, model: &str) -> Result<String, String> {
     let mut child = base_command(exe)
-        .args(analyze_args())
+        .args(analyze_args(model))
         .current_dir(cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1024,17 +1049,18 @@ fn run_analyze(exe: &Path, cwd: &Path, prompt: &str) -> Result<String, String> {
     Ok(stdout)
 }
 
-/// 대화 기록 분석 (Claude Code). 결과 텍스트의 학습 태그 해석은 프런트엔드(memory-learn.ts)가 맡는다.
+/// 턴마다 학습·압축용 분석 (Claude Code, 도구 없음). 결과 텍스트의 학습 태그 해석은 프런트엔드(memory-turn.ts)가 맡는다.
 #[tauri::command]
-pub async fn memory_analyze(app: AppHandle, prompt: String) -> Result<String, String> {
+pub async fn memory_analyze(app: AppHandle, prompt: String, model: Option<String>) -> Result<String, String> {
     if prompt.trim().is_empty() || prompt.len() > MAX_ANALYZE_PROMPT {
         return Err("INVALID_PROMPT".into());
     }
+    let model = analyze_model(model.as_deref())?;
     let exe = find_executable(&["claude"]).ok_or("AGENT_NOT_INSTALLED")?;
     // 프로젝트 폴더가 아닌 앱 데이터 폴더에서 실행한다 (도구가 없으므로 파일에 접근하지 않음)
     let cwd = crate::memory::export_path(&app)?.parent().map(Path::to_path_buf).ok_or("INVALID_PATH")?;
     std::fs::create_dir_all(&cwd).map_err(|e| e.to_string())?;
-    tauri::async_runtime::spawn_blocking(move || run_analyze(&exe, &cwd, &prompt))
+    tauri::async_runtime::spawn_blocking(move || run_analyze(&exe, &cwd, &prompt, model))
         .await
         .map_err(|e| e.to_string())?
 }

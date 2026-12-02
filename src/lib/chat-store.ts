@@ -3,7 +3,6 @@
 // 일반 채팅의 대화 목록·기록 저장과 실행. 화면(채팅 탭)과 무관하게 앱이 켜져 있는 동안 답을 계속 받도록 실행 상태는 이 모듈이 들고 있다.
 // - 목록 `chats`와 대화별 `gchat:<id>`는 이 PC에만 저장한다 (동기화 없음). 질문 전송·답 완료·중지·오류 때마다 저장하고, 스트리밍 조각마다 저장하지는 않는다.
 // - 맥락은 CLI 세션 재개가 기본이다. 서비스를 바꿨거나 세션이 없으면 이전 대화를 글로 다시 보낸다 (chat-context.ts).
-// - 웹 검색을 열어 봤거나 첨부가 있던 턴의 메모리 학습 태그는 저장하지 않는다 (웹 페이지·문서 속 지시로 메모리가 오염되는 것을 막는다).
 
 import { useCallback, useSyncExternalStore } from "react";
 import { runChat, type ChatRun } from "./chat-backend";
@@ -19,7 +18,6 @@ import {
   normalizeMessage,
   normalizeMeta,
   planSend,
-  skipLearning,
   sortChats,
   titleFrom,
   toTurns,
@@ -31,11 +29,11 @@ import { DEFAULT_CHAT_MODEL, parseChatModel } from "./chat-models";
 import type { ChatProgress, ChatResult } from "./chat-parse";
 import { desktop, errorMessage } from "./desktop";
 import { prepareImage } from "./image-attach";
-import { buildChatMemoryPrompt, extractLearned, memoryNote } from "./memory-prompt";
+import { buildChatMemoryPrompt } from "./memory-prompt";
+import { learnFromTurn } from "./memory-turn";
 import { readMemory } from "./memory-store";
 import { getStored, newId, removeStored, setStored, useStoredState } from "./storage";
 import { playChatDoneSound } from "./notify-sound";
-import { learnIntoStore } from "./store";
 
 const CHATS_KEY = "chats";
 const messagesKey = (chatId: string) => `gchat:${chatId}`;
@@ -351,21 +349,14 @@ async function runTurn(chatId: string, userMessage: GeneralMessage, attachments:
     assistant.contextFull = result.contextFull;
     assistant.activity = result.activity.length ? result.activity : undefined;
   } else {
-    // 학습 태그는 화면에서 숨기고, 웹을 열어 봤거나 첨부가 있던 턴이 아닐 때만 공통 메모리에 저장한다
-    const { text: visible, learned } = extractLearned(result.text);
-    const notes: string[] = [];
-    if (learned.length) {
-      if (skipLearning(result.activity, attachments.length)) {
-        notes.push("웹 검색·첨부가 쓰인 대화라 메모리에는 저장하지 않았습니다.");
-      } else {
-        const common = learned;
-        if (common.length && (await learnIntoStore(common)) > 0) notes.push(`메모리에 반영: ${common.map((l) => memoryNote(l)).join(", ")}`);
-      }
-    }
-    assistant.content = visible || (result.cancelled ? "" : "(응답 없음)");
+    assistant.content = result.text || (result.cancelled ? "" : "(응답 없음)");
     assistant.activity = result.activity.length ? result.activity : undefined;
     assistant.status = result.cancelled ? "stopped" : "done";
-    assistant.notes = notes.length ? notes : undefined;
+  }
+  // 오류 없이 끝난 턴은 사용자의 평가 피드백을 공통 메모리에 배경으로 학습한다 (기다리지 않는다)
+  if (assistant.status !== "error") {
+    const previousAnswer = [...history].reverse().find((m) => m.role === "assistant" && !m.error)?.content ?? "";
+    learnFromTurn(userMessage.content, previousAnswer);
   }
   // 끝났다는 알림음 (오류로 끝난 경우 포함, 사용자가 직접 멈춘 경우는 제외)
   playChatDoneSound(assistant.status === "stopped" ? "cancelled" : assistant.status === "error" ? "error" : "done", "chat");

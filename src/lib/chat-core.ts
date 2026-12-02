@@ -134,11 +134,6 @@ export function isSessionLostError(error: string | undefined): boolean {
   return !!error && /no conversation found|session.{0,40}not found|could not find.{0,30}session|no (saved )?session|thread.{0,40}not found|not find.{0,30}thread|no rollout/i.test(error);
 }
 
-/** 이번 턴에 웹을 열어 봤거나 첨부가 있었다면 답의 메모리 학습 태그를 저장하지 않는다 (웹 페이지·문서에 숨긴 지시로 메모리가 오염되는 것을 막는다) */
-export function skipLearning(activity: ChatActivity[] | undefined, attachmentCount: number): boolean {
-  return attachmentCount > 0 || (activity ?? []).some((a) => a.kind === "search" || a.kind === "fetch");
-}
-
 /** 채팅에 쓸 프로그램(CLI)을 찾지 못했을 때의 안내: 설치와 로그인 방법 */
 export function missingCliGuide(provider: ChatProvider): string {
   return provider === "claude"

@@ -21,10 +21,10 @@ import { docUpdates } from "@/lib/doc-updates";
 import { errorMessage } from "@/lib/desktop";
 import { helpText, matchSlash, parseSlash, planPrompt, type SlashAction } from "@/lib/slash-commands";
 import { MAX_ATTACHMENTS, isImageFile, prepareImage, type ImageAttachment } from "@/lib/image-attach";
-import { extractLearned, memoryNote } from "@/lib/memory-prompt";
 import { LEAD_MODEL_CHOICES, formatCost, formatRunStats, pickLeadModel, sessionPctTip } from "@/lib/models";
-import { getTeamChat, getTeamRoster, rememberModel, saveTeamChat, takeRunCost, useChat, useMemories, useTeamChat, useTeamRoster } from "@/lib/store";
+import { getTeamChat, getTeamRoster, rememberModel, saveTeamChat, takeRunCost, useChat, useTeamChat, useTeamRoster } from "@/lib/store";
 import { newId } from "@/lib/storage";
+import { learnFromTurn } from "@/lib/memory-turn";
 import { enabledSkillsOf } from "@/lib/skills-store";
 import { rolesFromRun, stripRoleTags, withRosterPrompt } from "@/lib/team-roster";
 import { stripPlanTags } from "@/lib/team-plan";
@@ -55,7 +55,6 @@ interface PendingPermission {
 
 export function ChatPanel({ project, backend, onPermissionModeChange, onAllowedToolsChange, onLeadModelChange, zoom, bindZoom: bind, onOpenFile }: Props) {
   const { messages, addMessage, patchMessage, sessions, setSession } = useChat(project.id);
-  const { learnMemories } = useMemories();
   const { live, publish, target, setTarget, focusMessage, openThread, bumpLeadUnread } = useTeam();
   const { data: teamData, update: updateTeamChat } = useTeamChat(project.id);
   // 마지막 실행의 팀 상태 — 다음 요청을 보내기 전까지 조직도에 완료 상태로 남긴다
@@ -69,6 +68,8 @@ export function ChatPanel({ project, backend, onPermissionModeChange, onAllowedT
   const frozenRef = useRef({ text: 0, act: 0 });
   const progressRef = useRef<AgentProgress | null>(null);
   const sendQueueRef = useRef<Promise<void>>(Promise.resolve());
+  // 실행 중에 전달된 추가 입력 (같은 턴의 사용자 말로 공통 메모리 학습에 함께 쓴다)
+  const extraUserRef = useRef<string[]>([]);
   /** 이번 실행에서 마지막으로 굳힌 답 메시지 (마지막에 남은 글이 없으면 통계·참고 사항을 여기에 붙인다) */
   const lastFrozenIdRef = useRef<string | null>(null);
   const [pending, setPending] = useState<PendingPermission[]>([]);
@@ -394,10 +395,10 @@ export function ChatPanel({ project, backend, onPermissionModeChange, onAllowedT
     const snap = progressRef.current;
     if (snap) {
       const done = frozenRef.current;
-      // 닫히지 않은 학습·역할 태그 앞부분이 걸려 있으면 그 앞에서 자른다 (태그가 두 말풍선에 걸쳐 새지 않게)
-      const open = extractLearned(snap.text).text !== extractLearned(snap.text, 3, true).text || stripRoleTags(snap.text) !== stripRoleTags(snap.text, true);
+      // 닫히지 않은 옛 역할 태그 앞부분이 걸려 있으면 그 앞에서 자른다 (태그가 두 말풍선에 걸쳐 새지 않게)
+      const open = stripRoleTags(snap.text) !== stripRoleTags(snap.text, true);
       const cut = open ? Math.max(done.text, snap.text.lastIndexOf("<")) : snap.text.length;
-      const part = stripPlanTags(stripRoleTags(extractLearned(snap.text.slice(done.text, cut)).text));
+      const part = stripPlanTags(stripRoleTags(snap.text.slice(done.text, cut)));
       const own = snap.activity.filter((x) => !x.by);
       const acts = own.slice(done.act);
       if (part || acts.length) lastFrozenIdRef.current = addMessage({ role: "assistant", content: part, agent: project.agent, activity: acts.length ? acts : undefined });
@@ -414,7 +415,10 @@ export function ChatPanel({ project, backend, onPermissionModeChange, onAllowedT
         setAttachError(errorMessage(error));
         return;
       }
-      if (delivered) return;
+      if (delivered) {
+        extraUserRef.current.push(typed);
+        return;
+      }
       await current.result.catch(() => undefined);
       for (let i = 0; i < 50 && runRef.current; i++) await new Promise((r) => setTimeout(r, 100));
       await submitRef.current(typed, true); // 이미 화면에 있으니 사용자 메시지는 다시 넣지 않는다 (이 새 실행이 끝나야 다음 말이 이어진다)
@@ -451,6 +455,9 @@ export function ChatPanel({ project, backend, onPermissionModeChange, onAllowedT
     }
     if (!shown) addMessage({ role: "user", content: typed, agent: project.agent, images: sent.length ? sent.map((a) => a.preview) : undefined });
 
+    // 사용자가 평가하는 대상은 이번 입력 직전의 어시스턴트 답변이다 (공통 메모리 턴 학습의 문맥)
+    const previousAnswer = [...messages].reverse().find((m) => m.role === "assistant" && !m.error && m.content.trim())?.content ?? "";
+    extraUserRef.current = [];
     const resumedFrom = sessions[project.agent];
     const threads = getTeamChat(project.id).threads;
     const roster = getTeamRoster(project.id);
@@ -490,20 +497,14 @@ export function ChatPanel({ project, backend, onPermissionModeChange, onAllowedT
       if (result.stats) result.stats = { ...result.stats, costUsd: takeRunCost(project.id, result.stats.costUsd, result.sessionId, resumedFrom) };
       setLastTeam({ members: result.team, activity: result.activity.filter((a) => a.by), leadModel: result.stats?.model, auto: result.auto });
       if (result.sessionId) setSession(project.agent, result.sessionId);
-      // 응답에 담긴 새 개인 취향·피드백을 공통 메모리에 반영하고 화면에서는 태그를 숨긴다
-      // (실행 중 보낸 메시지 앞에서 이미 저장한 앞부분은 빼고 나머지만 이 답에 남긴다. 학습 태그는 전체 글에서 한 번만 처리한다)
-      const { learned } = extractLearned(result.text);
+      // 실행 중 보낸 메시지 앞에서 이미 저장한 앞부분은 빼고 나머지만 이 답에 남긴다.
+      // 공통 메모리는 에이전트가 파일을 직접 고치고, 실행이 끝나면 앱이 그 파일을 읽어 저장한다 (backend/local.ts)
       const head = frozenRef.current.text;
       const rest = head > 0 && result.text.length >= head ? result.text.slice(head) : result.text;
-      const { text: learnedText } = extractLearned(rest);
       // 옛 역할 태그와 계획 태그는 화면에서만 숨긴다 (팀 명단은 실제로 부른 팀원에서 채운다)
-      const visibleText = stripPlanTags(stripRoleTags(learnedText));
+      const visibleText = stripPlanTags(stripRoleTags(rest));
       const notes = [...result.notes];
       if (autoCountRef.current > 0) notes.push(`권한 요청 ${autoCountRef.current}건을 자동 승인했습니다.`);
-      // 학습 항목은 공통 메모리에 저장한다 (Drive 동기화)
-      if (learned.length && (await learnMemories(learned)) > 0) {
-        notes.push(`메모리에 반영: ${learned.map((l) => memoryNote(l)).join(", ")}`);
-      }
       rememberModel(result.stats?.model);
       // 팀원이 일했으면 팀원별 스레드에 기록하고 총괄 답변에는 요약과 한 줄 링크만 남긴다 (팀원의 도구 기록은 저장하지 않는다)
       let team: ChatMessage["team"];
@@ -539,6 +540,8 @@ export function ChatPanel({ project, backend, onPermissionModeChange, onAllowedT
           ...(result.compacted ? { compactBoundary: true } : {}),
         });
       }
+      // 오류 없이 끝난 턴: 사용자의 평가 피드백을 공통 메모리에 배경으로 학습한다 (로컬·SSH 원격 공통, 기다리지 않는다)
+      if (!result.isError) learnFromTurn([typed, ...extraUserRef.current].join("\n\n"), previousAnswer);
       playChatDoneSound(result.cancelled ? "cancelled" : result.isError ? "error" : "done", "project");
     } catch (error) {
       addMessage({ role: "assistant", content: errorMessage(error), agent: project.agent, error: true });
@@ -549,6 +552,7 @@ export function ChatPanel({ project, backend, onPermissionModeChange, onAllowedT
       progressRef.current = null;
       frozenRef.current = { text: 0, act: 0 };
       lastFrozenIdRef.current = null;
+      extraUserRef.current = [];
       setFrozen(frozenRef.current);
       setPending([]);
     }
@@ -602,7 +606,7 @@ export function ChatPanel({ project, backend, onPermissionModeChange, onAllowedT
                   <Loader2 className="size-3 animate-spin" aria-hidden />
                   {pending.length ? `${agentName}가 응답을 기다립니다` : `${agentName} 작업 중…`}
                 </div>
-                {progress.text.length > frozen.text && <Markdown text={stripPlanTags(stripRoleTags(extractLearned(progress.text.slice(frozen.text), 3, true).text, true), true)} />}
+                {progress.text.length > frozen.text && <Markdown text={stripPlanTags(stripRoleTags(progress.text.slice(frozen.text), true), true)} />}
               </div>
             </div>
           )}

@@ -13,7 +13,6 @@ import { chatChoices, contextRatio, modelLabel, pickChatModel, shouldWarnContext
 import type { ChatActivity } from "@/lib/chat-parse";
 import { confirmAction } from "@/lib/confirm";
 import { desktop, errorMessage } from "@/lib/desktop";
-import { extractLearned } from "@/lib/memory-prompt";
 import { useHydrated } from "@/lib/storage";
 
 /** 이 계정의 ChatGPT 모델 목록 (앱을 켠 뒤 처음 한 번만 Codex에 물어본다) */
@@ -227,7 +226,7 @@ function ChatView({ chat, choices }: { chat: ChatMeta; choices: ChatModelChoice[
     void sendMessage(chat.id, { text, attachments: sending });
   }
 
-  const visibleProgress = progress ? extractLearned(progress.text, 3, true).text : "";
+  const visibleProgress = progress ? progress.text : "";
 
   return (
     <div ref={bind} className="flex h-full min-h-0 flex-col">

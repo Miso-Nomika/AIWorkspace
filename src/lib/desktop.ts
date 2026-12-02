@@ -160,6 +160,8 @@ export const desktop = {
   memoWrite: (projectId: string, content: string) => invoke<void>("memo_write", { projectId, content }),
   /** 프로젝트의 개인 메모 폴더 지우기 (없어도 오류 없음) */
   memoDelete: (projectId: string) => invoke<void>("memo_delete", { projectId }),
+  /** 프로젝트 삭제 시 Claude Code의 대화 기록(~/.claude/projects/<경로>, memory 폴더 제외)을 지운다. hostId가 있으면 그 SSH 원격 호스트에서 */
+  claudeRecordsDelete: (path: string, hostId?: string) => invoke<void>("claude_records_delete", { path, hostId }),
   readProjectFile: (root: string, path: string) => invoke<string>("read_project_file", { root, path }),
   /** 프로젝트 안의 글 파일을 통째로 쓴다 (없으면 만들고 있으면 덮어씀, 폴더는 만들지 않음) */
   /** 파일 트리: 폴더(parent, ""=최상위) 안에 빈 파일·폴더를 만든다. 같은 이름이 있으면 실패. 새 항목의 상대 경로 */
@@ -324,10 +326,11 @@ export const desktop = {
   claudeUsageProbe: () => invoke<string | null>("claude_usage_probe"),
   /** Rust가 자동으로(또는 트레이 메뉴로) 실행한 사용량 확인의 결과(rate_limit_event 한 줄)를 받는다. 구독 해제 함수를 돌려준다 */
   onUsageProbed: (callback: (line: string) => void) => listen<string>("usage-probed", (event) => callback(event.payload)),
-  /** 대화 기록 분석 (Claude Code, 도구 없이). 결과 텍스트에 학습 태그가 담긴다 */
+  /** 학습·압축용 분석 (Claude Code, 도구 없이). 결과 텍스트에 학습 태그가 담긴다 */
   /** 점검용 실행(AIWORKSPACE_DATA_DIR)인지 */
   isTestRun: () => invoke<boolean>("is_test_run_cmd"),
-  memoryAnalyze: (prompt: string) => invoke<string>("memory_analyze", { prompt }),
+  /** model: sonnet(기본) 또는 haiku — 도구 없이 한 번 실행한다 */
+  memoryAnalyze: (prompt: string, model?: "haiku") => invoke<string>("memory_analyze", { prompt, model }),
   memoryExport: (markdown: string, globalMarkdown: string, claudeGlobal: boolean) =>
     invoke<{ path: string; claudeGlobal: string | null }>("memory_export", {
       markdown,

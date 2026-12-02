@@ -5,21 +5,21 @@
 //
 // 데이터 범위 (클라우드 동기화 기준)
 // - 기기 전용: projects, chat:<id>, session:<id>, device — 이 PC의 폴더 경로와 묶여 있어 동기화하지 않는다.
-// - 기기 전용(화면): ui(사이드바·패널 너비), setup(첫 실행 설정), learn(대화 기록 학습 상태).
+// - 기기 전용(화면): ui(사이드바·패널 너비), setup(첫 실행 설정).
 // - 동기화 대상: memories — 개인 취향 등 AI가 관리하는 글 한 덩어리. prefs — 테마.
 //   Google Drive 폴더로 모든 PC와 양방향 동기화한다 (memory-sync.ts, 나중에 쓴 쪽이 이김).
 
 import { useCallback, useEffect, useMemo } from "react";
 import { desktop, isDesktop } from "./desktop";
 import { trimBeforePreviousBoundary } from "./chat-trim";
+import { claudeRecordsTarget } from "./claude-records";
 import { migrateProjects } from "./legacy";
 import { addPctSample, getPctSamples, PCT_SEED, runCost, setPctSamples, withModelSeen, type CostMark, type ModelSeen, type PctSamples } from "./models";
 import { mergeRoles, migrateMemberModels, removeRole, setRoleModel, type RosterRole } from "./team-roster";
 import { EMPTY_TEAM_CHAT, type TeamChatData } from "./team-thread";
 import { EMPTY_MEMORY, normalizeMemory } from "./memory-merge";
 import type { LearnedMemory } from "./memory-prompt";
-import { maybeCompactMemory } from "./memory-compact";
-import { learnMemory, migrateMemoryStorage, readMemory } from "./memory-store";
+import { learnMemory, migrateMemoryStorage } from "./memory-store";
 import { getStored, newId, removeStored, setStored, useStoredState, whenStorageReady } from "./storage";
 import type { AgentId, ChatMessage, Project } from "./types";
 
@@ -86,6 +86,8 @@ export function useProjects() {
 
   const deleteProject = useCallback(
     (id: string) => {
+      // 지우기 전에 Claude Code 기록 위치를 정한다 (같은 폴더를 쓰는 다른 프로젝트가 남아 있으면 지우지 않는다)
+      const records = claudeRecordsTarget(getStored<Project[]>("projects", EMPTY_PROJECTS), id);
       setProjects((prev) => prev.filter((p) => p.id !== id));
       removeStored(chatKey(id));
       removeStored(sessionKey(id));
@@ -94,6 +96,8 @@ export function useProjects() {
       removeStored(costKey(id));
       // 개인 메모 폴더도 지운다 (기다리지 않고, 실패는 기록만 한다)
       if (isDesktop()) void desktop.memoDelete(id).catch((error) => console.error("[memo] 삭제 실패", error));
+      // Claude Code가 그 폴더에 남긴 대화 기록도 지운다 (memory 폴더는 남긴다. 기다리지 않고, 실패는 기록만 한다)
+      if (isDesktop() && records) void desktop.claudeRecordsDelete(records.path, records.hostId).catch((error) => console.error("[claude] 대화 기록 삭제 실패", error));
     },
     [setProjects],
   );
@@ -164,9 +168,9 @@ export function useChat(projectId: string) {
       const id = newId();
       setMessages((prev) => {
         const next = [...prev, { ...msg, id, createdAt: new Date().toISOString() }];
-        // 요약 경계가 생기면 이전 경계 앞의 대화를 지운다 (자동 학습이 처리한 것까지만)
+        // 요약 경계가 생기면 이전 경계 앞의 대화를 지운다 (공통 메모리 학습은 턴마다 끝나므로 지금까지의 대화는 모두 처리된 것)
         if (!msg.compactBoundary) return next;
-        return trimBeforePreviousBoundary(next, getStored<{ lastMessageAt?: string | null }>("learn", {}).lastMessageAt ?? null);
+        return trimBeforePreviousBoundary(next, new Date().toISOString());
       });
       return id;
     },
@@ -198,24 +202,18 @@ export function useChat(projectId: string) {
 }
 
 /**
- * 공통 메모리(글 한 덩어리). 화면에서는 읽기만 하고, 고치는 것은 AI의 학습 태그(learnMemories)뿐이다.
+ * 공통 메모리(글 한 덩어리). 화면에서는 읽기만 하고, 고치는 것은 턴마다 학습(memory-turn.ts, Haiku)뿐이다.
  * 동기화는 memory-sync.ts가 이 데이터를 기준으로 백그라운드에서 처리한다.
  */
 export function useMemories() {
   const [stored] = useStoredState<unknown>("memories", null);
   const memory = useMemo(() => normalizeMemory(stored) ?? EMPTY_MEMORY, [stored]);
-
-  /** AI 응답에서 학습한 변경을 공통 메모리에 반영한다. 바뀐 항목 수를 돌려준다 */
-  const learnMemories = useCallback((items: LearnedMemory[]) => learnIntoStore(items), []);
-
-  return { memory, learnMemories };
+  return { memory };
 }
 
-/** 학습 항목을 공통 메모리에 반영 (훅 밖 — 대화 기록 학습 등에서도 사용). 저장 직전 Drive 최신본을 받아 그 위에 적용한다. 바뀐 항목 수 */
+/** 학습 항목을 공통 메모리에 반영 (훅 밖 — 턴마다 학습에서 사용). 저장 직전 Drive 최신본을 받아 그 위에 적용한다. 바뀐 항목 수 */
 export async function learnIntoStore(items: LearnedMemory[]): Promise<number> {
   const changed = await learnMemory(items);
-  // 반영 뒤 글이 6,000자를 넘었으면 백그라운드로 압축한다
-  if (changed > 0) maybeCompactMemory(readMemory());
   return changed;
 }
 

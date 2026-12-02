@@ -1,5 +1,6 @@
 mod agent;
 mod chat;
+mod claude_records;
 mod cleanup;
 mod data;
 mod home;
@@ -13,6 +14,7 @@ mod remote;
 mod session;
 mod sheet;
 mod skills;
+mod subagent_check;
 mod terminal;
 mod tray;
 mod watch;
@@ -53,6 +55,15 @@ fn install_kind() -> &'static str {
   } else {
     "package"
   }
+}
+
+/// 팀원 작업 확인 훅으로 불렸는지 (`aiworkspace --subagent-check`). 창을 띄우지 않고 판정만 출력하고 끝난다
+pub fn subagent_check_requested() -> bool {
+  subagent_check::requested()
+}
+
+pub fn run_subagent_check() {
+  subagent_check::run_hook();
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -142,6 +153,7 @@ pub fn run() {
       memo::memo_read,
       memo::memo_write,
       memo::memo_delete,
+      claude_records::claude_records_delete,
       workspace::git_diff,
       workspace::git_commit,
       workspace::git_push,

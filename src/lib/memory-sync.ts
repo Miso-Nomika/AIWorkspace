@@ -131,10 +131,11 @@ async function exportAgentMemory(merged: Memory, settings: SyncSettings): Promis
     // 전역 CLAUDE.md(~/.claude)에 같은 메모리가 들어가면 Claude가 그 파일도 읽으므로 앱이 넘기는 파일에서는 목록을 뺀다 (두 번 들어가지 않게).
     // 전역 파일에 쓰지 못했으면(경로 없음·쓰기 실패) 목록을 다시 넣어 메모리가 빠지지 않게 한다.
     const globalMarkdown = buildGlobalMemoryPrompt(merged);
-    let result = await desktop.memoryExport(buildMemoryPrompt(merged), globalMarkdown, settings.claudeGlobal).catch(() => null);
+    const markdown = buildMemoryPrompt(merged);
+    let result = await desktop.memoryExport(markdown, globalMarkdown, settings.claudeGlobal).catch(() => null);
     if (!result || (settings.claudeGlobal && !result.claudeGlobal)) {
       // (같은 설정으로 다시 호출: 앱 파일은 목록을 넣어 먼저 쓰고, 전역 파일 쓰기가 또 실패하면 오류만 기록한다)
-      result = await desktop.memoryExport(buildMemoryPrompt(merged), globalMarkdown, settings.claudeGlobal);
+      result = await desktop.memoryExport(markdown, globalMarkdown, settings.claudeGlobal);
     }
     setState({ exportPath: result.path });
   } catch (error) {

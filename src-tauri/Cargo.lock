@@ -19,7 +19,7 @@ dependencies = [
 
 [[package]]
 name = "aiworkspace"
-version = "0.22.3"
+version = "0.22.4"
 dependencies = [
  "base64 0.22.1",
  "calamine",

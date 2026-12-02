@@ -30,8 +30,8 @@ function locationLabel(p: Project, hostName: (id: string) => string | undefined)
 
 function deleteMessage(p: Project) {
   return p.location
-    ? `'${p.name}' 프로젝트 등록을 해제할까요?\n폴더와 파일은 삭제되지 않습니다.\n(${p.location.path})`
-    : `'${p.name}' 프로젝트를 삭제할까요?`;
+    ? `'${p.name}' 프로젝트 등록을 해제할까요?\n폴더와 파일은 그대로 두고, 이 프로젝트의 대화 기록(Claude Code 기록 포함)은 모두 삭제됩니다.\n(${p.location.path})`
+    : `'${p.name}' 프로젝트와 대화 기록을 삭제할까요?`;
 }
 
 export function ProjectList() {

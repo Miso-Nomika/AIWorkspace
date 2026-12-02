@@ -1,6 +1,6 @@
 [package]
 name = "aiworkspace"
-version = "0.22.3"
+version = "0.22.4"
 description = "AIWorkspace desktop app"
 authors = ["cudje"]
 license = ""
