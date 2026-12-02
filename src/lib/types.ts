@@ -36,7 +36,6 @@ export interface TeamSummary {
   role: string;
   /** 같은 팀원을 다시 부른 호출은 같은 값(스레드 이름) — 칩에서 한 팀원으로 묶을 때 쓴다 */
   of?: string;
-  access: "member" | "reviewer";
   title: string;
   status: "done" | "error" | "working" | "stopped";
   model?: string;

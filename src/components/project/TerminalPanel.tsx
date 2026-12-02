@@ -12,6 +12,9 @@ const THEMES = {
   light: { background: "#ffffff", foreground: "#1f2937", cursor: "#1f2937", selectionBackground: "#bfdbfe" },
 };
 
+/** Ctrl+Shift+V에 브라우저 기본 붙여넣기가 일어나는 엔진인지 (리눅스 WebKitGTK) */
+const NATIVE_SHIFT_PASTE = typeof navigator !== "undefined" && /Linux/.test(navigator.userAgent) && !/Android/.test(navigator.userAgent);
+
 interface Props {
   /** 셸 이름표: 프로젝트 선택 화면은 "home", 프로젝트 화면은 "p-<프로젝트 id>" (이름표마다 셸이 하나, 화면을 닫아도 셸은 남는다) */
   sessionKey: string;
@@ -82,11 +85,17 @@ export function TerminalPanel({ sessionKey, root, title, ids, autoFocus = false,
         if (e.type !== "keydown" || !e.ctrlKey || e.altKey) return true;
         const key = e.key.toLowerCase();
         if (e.shiftKey && key === "c") {
+          e.preventDefault();
           copySelection();
           return false;
         }
+        // 리눅스(WebKitGTK)는 Ctrl+Shift+V에 브라우저 기본 붙여넣기가 일어나 xterm의 paste 이벤트로 붙는다 — 여기서 또 붙이면 두 번 붙는다.
+        // 그 환경에서는 클립보드 읽기(readText)가 거부되기도 하므로 기본 붙여넣기 한 번에 맡긴다. 그 밖(Windows)은 직접 붙인다
         if (e.shiftKey && key === "v") {
-          paste();
+          if (!NATIVE_SHIFT_PASTE) {
+            e.preventDefault();
+            paste();
+          }
           return false;
         }
         if (!e.shiftKey && key === "c" && t.hasSelection()) {

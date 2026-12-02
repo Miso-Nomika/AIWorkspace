@@ -68,6 +68,13 @@ pub fn run_subagent_check() {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+  // 리눅스(WebKitGTK): DMA-BUF 렌더러는 NVIDIA 드라이버 등에서 창이 통째로 멈춘 채 풀리지 않는 문제가 있어 끈다.
+  // 웹뷰를 만들기 전(스레드가 생기기 전)에 정해야 한다. 사용자가 직접 값을 준 경우는 그대로 둔다.
+  #[cfg(target_os = "linux")]
+  if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
+    // SAFETY: 앱 시작 직후, 다른 스레드를 만들기 전이다
+    unsafe { std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1") };
+  }
   let mut builder = tauri::Builder::default();
   // 두 번째로 실행하면 새 창 대신 이미 떠 있는(숨겨졌을 수도 있는) 창을 앞으로 가져온다.
   // (점검용 실행처럼 데이터 폴더를 따로 지정한 경우는 서로 독립이므로 제외한다. 다른 플러그인보다 먼저 등록해야 한다.)

@@ -2,7 +2,7 @@
 
 // 팀원 대화 화면 조각: 팀원 스레드 본문, 총괄 답변 아래의 팀 요약·링크.
 
-import { ChevronRight, FileText, Pencil, Search } from "lucide-react";
+import { ChevronRight, FileText } from "lucide-react";
 import { useEffect, useState } from "react";
 import { flushSync } from "react-dom";
 import { Markdown } from "./Markdown";
@@ -42,7 +42,6 @@ export function TeamSummaryLines({ team, links, onOpen }: { team?: TeamSummary[]
     <div className="mt-2 space-y-1 border-t border-border pt-2 text-xs text-muted" data-testid="team-summary">
       {team?.map((t) => (
         <p key={t.role} className="flex flex-wrap items-center gap-x-1.5" title={t.model}>
-          {t.access === "reviewer" ? <Search className="size-3" aria-label="읽기 전용" /> : <Pencil className="size-3" aria-label="수정 가능" />}
           <span className="font-medium text-foreground">{t.role}</span>
           <span>{[t.title, STATUS_TEXT[t.status], t.model ? modelLabel(t.model) : "", `도구 ${t.toolCount}회`].filter(Boolean).join(" · ")}</span>
         </p>

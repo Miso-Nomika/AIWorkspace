@@ -2,7 +2,7 @@
 // 옛 대화에는 총괄이 쓰던 `<aiws-role …>…</aiws-role>` 태그가 남아 있을 수 있어 화면에서만 숨긴다(stripRoleTags).
 // (순수 함수, 외부 의존 없음 — node로 직접 테스트 가능)
 
-import { numberRoles, type TeamAccess, type TeamMember } from "./team-status.ts";
+import { numberRoles, type TeamMember } from "./team-status.ts";
 
 export const ROLE_NAME_MAX = 20;
 export const ROLE_GUIDE_MAX = 200;
@@ -10,7 +10,6 @@ export const ROSTER_MAX = 12;
 
 export interface RosterRole {
   name: string;
-  access: TeamAccess;
   /** 역할 지침 한 문장 */
   guide: string;
   /** 이 팀원이 쓸 모델 (없으면 sonnet) */
@@ -32,11 +31,11 @@ function oneLine(text: string): string {
 }
 
 /** 입력 한 건을 검증해 명단 항목으로. 이름·지침이 비었으면 null, 길면 한도에서 자른다 */
-export function normalizeRole(input: { name?: unknown; access?: unknown; guide?: unknown; model?: unknown }): RosterRole | null {
+export function normalizeRole(input: { name?: unknown; guide?: unknown; model?: unknown }): RosterRole | null {
   const name = oneLine(String(input.name ?? "")).slice(0, ROLE_NAME_MAX);
   const guide = oneLine(String(input.guide ?? "")).slice(0, ROLE_GUIDE_MAX);
   if (!name || !guide) return null;
-  const role: RosterRole = { name, access: input.access === "reviewer" ? "reviewer" : "member", guide };
+  const role: RosterRole = { name, guide };
   if (input.model !== undefined) role.model = roleModel(input);
   return role;
 }
@@ -75,7 +74,7 @@ export function rolesFromRun(roster: RosterRole[], members: TeamMember[]): Roste
     if (known.has(name) || out.has(name)) return; // 다시 부른 호출은 처음 호출의 맡은 일·모델을 쓴다
     const guide = m.title.trim() || m.mission?.trim() || "총괄이 만든 팀원";
     const model: RoleModel = /opus/i.test(m.model ?? "") ? "opus" : "sonnet";
-    const role = normalizeRole({ name, access: m.access, guide, model });
+    const role = normalizeRole({ name, guide, model });
     if (role) out.set(name, role);
   });
   return [...out.values()];
@@ -104,11 +103,11 @@ export function rosterPrompt(roster: RosterRole[], wakeIds?: Record<string, stri
   if (!roster.length) return "";
   const lines = roster.map((r) => {
     const id = wakeIds?.[r.name];
-    return `- ${r.name} (${r.access}, model: ${roleModel(r)}${id ? `, id: ${id}` : ""}): ${r.guide}`;
+    return `- ${r.name} (model: ${roleModel(r)}${id ? `, id: ${id}` : ""}) 마지막 작업: ${r.guide}`;
   });
   return [
     "<aiws-team>",
-    "이전에 만든 팀원 명단입니다. 같은 종류의 일에는 같은 팀원을 다시 씁니다. id가 있는 팀원은 먼저 SendMessage(to=id)로 이어서 시키세요(SendMessage가 없으면 ToolSearch로 불러옵니다). 팀원이 앞선 작업을 기억하므로 새 지시만 보냅니다. id가 없거나 SendMessage가 실패하면 같은 이름·지침과 명단의 model로 Agent를 다시 부릅니다. Agent를 부를 때는 항상 model을 넘깁니다.",
+    "이전에 만든 팀원 명단입니다. 다시 지시나 이어지는 작업이면 같은 팀원에게 SendMessage(to=id)로 새 지시만 보냅니다(SendMessage가 없으면 ToolSearch로 불러옵니다). id가 없거나 SendMessage가 실패하면 같은 이름과 명단의 model로 Agent를 새로 부릅니다.",
     ...lines,
     "</aiws-team>",
   ].join("\n");

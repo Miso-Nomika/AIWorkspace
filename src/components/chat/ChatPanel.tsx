@@ -139,7 +139,6 @@ export function ChatPanel({ project, backend, onPermissionModeChange, onAllowedT
   const targetNames = [...new Set([...Object.keys(teamData.threads), ...liveNames, ...roster.map((r) => r.name)])];
   const thread = target ? teamData.threads[target] : undefined;
   const targetLive: TeamMember | undefined = target ? live.members.findLast((_, i) => liveNames[i] === target) : undefined;
-  const targetAccess = thread?.access ?? targetLive?.access ?? roster.find((r) => r.name === target)?.access ?? "member";
   const inputValueRef = useRef(input);
   const targetRef = useRef(target);
   const draftsRef = useRef<Record<string, string>>({});
@@ -329,8 +328,8 @@ export function ChatPanel({ project, backend, onPermissionModeChange, onAllowedT
     delete draftsRef.current[role];
     saveTeamChat(project.id, addUserMessage(getTeamChat(project.id), role, newId(), typed, new Date().toISOString()));
     const guide = roster.find((r) => r.name === role || r.name === role.replace(/ \d+$/, ""))?.guide;
-    const seeds: TeamSeed[] = wake && before?.toolUseId && before.agentId ? [{ id: before.toolUseId, role, access: targetAccess, title: "", agentId: before.agentId }] : [];
-    const prompt = buildRelayPrompt({ role, access: targetAccess, agentId: wake ? before?.agentId : undefined, guide, context: recentContext(before), message: typed });
+    const seeds: TeamSeed[] = wake && before?.toolUseId && before.agentId ? [{ id: before.toolUseId, role, title: "", agentId: before.agentId }] : [];
+    const prompt = buildRelayPrompt({ role, agentId: wake ? before?.agentId : undefined, guide, context: recentContext(before), message: typed });
     const fail = (content: string) =>
       saveTeamChat(project.id, addRelayReply(getTeamChat(project.id), role, { id: newId(), content, createdAt: new Date().toISOString(), status: "error" }));
     let current: AgentRun;
@@ -469,7 +468,7 @@ export function ChatPanel({ project, backend, onPermissionModeChange, onAllowedT
     // 앞선 실행에서 만든 팀원: 총괄이 SendMessage로 다시 부르면 박스를 만들고 같은 이름의 스레드에 기록한다
     const known: Record<string, TeamKnown> = {};
     for (const [name, t] of Object.entries(threads)) {
-      if (t.agentId && canWake(t, resumedFrom)) known[t.agentId] = { name, access: t.access, model: t.lastModel, toolUseId: t.toolUseId };
+      if (t.agentId && canWake(t, resumedFrom)) known[t.agentId] = { name, model: t.lastModel, toolUseId: t.toolUseId };
     }
     let current: AgentRun;
     try {

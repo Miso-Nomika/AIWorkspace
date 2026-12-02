@@ -7,6 +7,7 @@
 //! 프런트엔드가 넘기는 root 문자열이 `ssh://<hostId>/<원격 절대경로>`이면 원격 프로젝트다.
 
 pub mod agent;
+pub mod check;
 pub mod claude;
 pub mod cmds;
 pub mod ops;

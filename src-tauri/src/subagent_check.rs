@@ -5,8 +5,9 @@
 //! 2. PostToolUse(Agent·SendMessage)·UserPromptSubmit → `--subagent-deliver`: 팀원 결과가 총괄에게 돌아오는 순간 그 파일을 읽어
 //!    `additionalContext`로 총괄 대화에 넣는다. 앞서 부른 팀원(포그라운드)은 Agent 도구 결과로, 백그라운드 팀원은
 //!    완료 알림(`<task-notification>`이 UserPromptSubmit으로 들어옴)으로 돌아오며 `<task-id>`가 agent_id와 같다 (실제 Claude Code로 확인).
-//! - Haiku 호출이 실패하거나 시간이 넘으면 아무것도 적지 않고 로그만 남긴다.
-//! - 로컬 프로젝트 실행에만 등록한다 (원격 PC에는 이 실행 파일이 없다).
+//! - Haiku 호출이 실패하거나 시간이 넘거나 응답을 읽을 수 없으면 "확인하지 못함" 글을 적어 총괄이 통과와 구별하게 한다.
+//! - 원격 프로젝트는 원격 PC에 이 실행 파일이 없으므로 `remote/check.rs`가 같은 판정 함수(프롬프트·판정·결과 글)를 쓰고
+//!   원격에는 sh 훅 스크립트만 올려 요청을 중계한다.
 
 use serde_json::{json, Value};
 use std::io::{Read, Write};
@@ -25,7 +26,13 @@ const DELIVER_TIMEOUT_SECS: u64 = 10;
 /// Haiku 확인에 주는 시간 (훅 시간보다 짧게)
 const CHECK_TIMEOUT: Duration = Duration::from_secs(150);
 const MAX_INSTRUCTION_CHARS: usize = 12_000;
-const MAX_REPORT_CHARS: usize = 6_000;
+/// 앞 대화(지시·보고)에 주는 글자 수. 넘치면 오래된 것부터 버린다
+const MAX_EARLIER_CHARS: usize = 12_000;
+/// 팀원 보고에 주는 글자 수. Haiku 입력은 지시 12,000 + 앞 대화 12,000 + 보고 12,000자 안쪽이라 넉넉하다.
+/// 넘으면 앞·뒤를 남기고 가운데를 줄인다 (`clip_middle`)
+const MAX_REPORT_CHARS: usize = 12_000;
+/// 앞 대화(참고용)의 보고 하나에 주는 글자 수 (앞 대화 전체 상한 안에 지시와 함께 들어가도록 작게)
+const MAX_EARLIER_REPORT_CHARS: usize = 4_000;
 const MAX_REASON_CHARS: usize = 2_000;
 /// 이 시간이 지나도록 전달되지 않은 결과 파일은 지운다
 const STALE_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
@@ -83,32 +90,71 @@ fn instruction_text(v: &Value) -> Option<String> {
             .join("\n"),
         _ => String::new(),
     };
+    let text = strip_system_reminders(&text);
     let head = text.trim_start();
-    let injected = head.is_empty()
-        || head.starts_with("<task-notification>")
-        || head.starts_with("[SYSTEM NOTIFICATION")
-        || (head.starts_with("<system-reminder>") && head.trim_end().ends_with("</system-reminder>") && head.matches("<system-reminder>").count() == 1);
-    if injected { None } else { Some(text) }
+    let injected = head.is_empty() || head.starts_with("<task-notification>") || head.starts_with("[SYSTEM NOTIFICATION");
+    if injected { None } else { Some(text.trim().to_string()) }
 }
 
-/// 팀원 대화 기록(JSONL)에서 총괄의 가장 최근 지시 = 지금 검사할 일. 이어서 시킨 팀원(SendMessage)은 첫 지시가 아니라 마지막 지시가 이번 일이다
-pub fn latest_instruction(transcript: &str) -> Option<String> {
-    transcript.lines().filter_map(|line| serde_json::from_str::<Value>(line).ok()).filter_map(|v| instruction_text(&v)).last()
+/// 하네스가 붙인 `<system-reminder>…</system-reminder>` 블록을 모두 지운다. 닫는 태그가 없는 블록은 그대로 둔다
+fn strip_system_reminders(text: &str) -> String {
+    const OPEN: &str = "<system-reminder>";
+    const CLOSE: &str = "</system-reminder>";
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(start) = rest.find(OPEN) {
+        let Some(len) = rest[start..].find(CLOSE) else { break };
+        out.push_str(&rest[..start]);
+        rest = &rest[start + len + CLOSE.len()..];
+    }
+    out.push_str(rest);
+    out
 }
 
-/// 지시에서 팀원을 가리키는 짧은 이름: 중간에 도착한 메시지의 머리말과 `<…>` 블록 줄을 건너뛴 첫 줄
-pub fn instruction_label(instruction: &str) -> String {
-    const PREFIX: &str = "The coordinator sent a message while you were working:";
-    let text = instruction.trim_start();
-    let mut text = text.strip_prefix(PREFIX).unwrap_or(text).trim_start();
-    // 앱이 앞에 붙인 `<aiws-…>…</aiws-…>` 블록(팀 명단·지침 변경)은 건너뛴다
-    while text.starts_with("<aiws-") {
-        match text.find("</aiws-").and_then(|i| text[i..].find('>').map(|j| i + j + 1)) {
-            Some(end) => text = text[end..].trim_start(),
-            None => break,
+/// 한 줄 기록(assistant 항목)의 text 블록 글을 이어 붙인다 (도구 호출·생각 블록은 뺀다)
+fn assistant_text(v: &Value) -> Option<String> {
+    let message = v.get("message");
+    let role = message.and_then(|m| m.get("role")).and_then(Value::as_str).or_else(|| v.get("type").and_then(Value::as_str));
+    if role != Some("assistant") {
+        return None;
+    }
+    let text = match message.and_then(|m| m.get("content")).or_else(|| v.get("content")) {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(blocks)) => blocks
+            .iter()
+            .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    };
+    Some(text).filter(|t| !t.trim().is_empty())
+}
+
+/// 팀원이 일하는 중에 총괄이 SendMessage를 보내면 Claude Code가 그 메시지 앞에 붙이는 머리말 (앱이 쓰는 글이 아니라 영어로 온다)
+const MID_WORK_PREFIX: &str = "The coordinator sent a message while you were working:";
+
+/// 팀원 대화 기록(JSONL)에서 대화 흐름: (총괄의 지시, 그 뒤 팀원의 최종 보고). 보고는 다음 지시 전 assistant 항목 중 마지막 text 글이고 없으면 빈 글.
+/// 일하는 중에 도착한 메시지(MID_WORK_PREFIX)는 같은 일에 대한 추가 지시이므로 새 지시로 나누지 않고 직전 지시에 덧붙인다
+pub fn conversation_turns(transcript: &str) -> Vec<(String, String)> {
+    let mut turns: Vec<(String, String)> = Vec::new();
+    for v in transcript.lines().filter_map(|line| serde_json::from_str::<Value>(line).ok()) {
+        if let Some(instruction) = instruction_text(&v) {
+            match (instruction.strip_prefix(MID_WORK_PREFIX), turns.last_mut()) {
+                (Some(extra), Some(turn)) => turn.0.push_str(&format!("\n\n[일하는 중 추가 지시]\n{}", extra.trim())),
+                _ => turns.push((instruction, String::new())),
+            }
+        } else if let (Some(text), Some(turn)) = (assistant_text(&v), turns.last_mut()) {
+            turn.1 = text;
         }
     }
-    text.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('<')).unwrap_or("").to_string()
+    turns
+}
+
+/// 팀원 대화 기록에서 총괄의 가장 최근 지시 = 지금 검사할 일. 이어서 시킨 팀원(SendMessage)은 첫 지시가 아니라 마지막 지시가 이번 일이다
+#[cfg(test)]
+pub fn latest_instruction(transcript: &str) -> Option<String> {
+    conversation_turns(transcript).pop().map(|(instruction, _)| instruction)
 }
 
 fn clip(text: &str, max: usize) -> String {
@@ -116,29 +162,73 @@ fn clip(text: &str, max: usize) -> String {
     if text.chars().count() <= max { text.to_string() } else { format!("{}…", text.chars().take(max).collect::<String>()) }
 }
 
-/// Haiku에게 보낼 확인 프롬프트
-pub fn build_check_prompt(instruction: &str, report: &str) -> String {
-    [
-        "A lead instructed a teammate to do some work in this project folder. The teammate says it is done.",
-        "Check whether the teammate did exactly what the lead instructed, by comparing the instruction with what is actually in the files (use Read, Grep and Glob).",
+/// 보고가 상한을 넘으면 앞 3분의 1과 뒤 3분의 2를 남기고 가운데를 줄인다 (보고 끝에는 바꾼 파일·결과 요약이 오므로 뒤를 더 남긴다)
+fn clip_middle(text: &str, max: usize) -> String {
+    let text = text.trim();
+    let total = text.chars().count();
+    if total <= max {
+        return text.to_string();
+    }
+    let head_len = max / 3;
+    let tail_len = max - head_len;
+    let head: String = text.chars().take(head_len).collect();
+    let tail: String = text.chars().skip(total - tail_len).collect();
+    format!("{head}\n[…가운데 {}자 생략…]\n{tail}", total - max)
+}
+
+/// 앞 대화 글: 지시·보고를 순서대로 `[지시 n]`/`[팀원 보고 n]`으로. 글자 수 상한을 넘으면 오래된 것부터 버린다
+fn earlier_conversation(earlier: &[(String, String)]) -> String {
+    let mut blocks: Vec<String> = Vec::new();
+    let mut used = 0;
+    for (i, (instruction, report)) in earlier.iter().enumerate().rev() {
+        let mut block = format!("[지시 {}]\n{}", i + 1, clip(instruction, MAX_INSTRUCTION_CHARS));
+        if !report.trim().is_empty() {
+            block.push_str(&format!("\n[팀원 보고 {}]\n{}", i + 1, clip_middle(report, MAX_EARLIER_REPORT_CHARS)));
+        }
+        let len = block.chars().count();
+        if used + len > MAX_EARLIER_CHARS && !blocks.is_empty() {
+            break;
+        }
+        used += len;
+        blocks.push(clip(&block, MAX_EARLIER_CHARS));
+    }
+    blocks.reverse();
+    blocks.join("\n\n")
+}
+
+/// Haiku에게 보낼 확인 프롬프트. earlier: 마지막 지시 이전의 (지시, 보고), instruction: 지금 판정할 마지막 지시
+pub fn build_check_prompt(earlier: &[(String, String)], instruction: &str, report: &str) -> String {
+    let mut lines: Vec<String> = [
+        "총괄이 팀원에게 이 프로젝트 폴더에서 할 일을 지시했고, 팀원은 끝났다고 합니다.",
+        "지시와 실제 파일 내용을 비교해(Read·Grep·Glob 사용) 팀원이 지시대로 했는지 확인합니다.",
         "",
-        "Rules:",
-        "- Check only what the instruction asked: the files to change, the scope, the exact wording or values, deletions, and things it said not to touch.",
-        "- Do not judge code style, naming or quality, and do not do a full review.",
-        "- Trust the teammate's report only where you cannot see the result in the files.",
-        "- If something the instruction asked for is missing, partly done, or different, or something it said not to do was done, answer ok:false.",
-        "- The reason must be a concrete instruction to the teammate saying what is missing or different and what to do about it (file names and exact text where possible).",
-        "- Output a single JSON object only, no explanation and no code block marks:",
+        "규칙:",
+        "- 지시가 요구한 것만 확인합니다: 바꿀 파일, 범위, 정확한 문구나 값, 삭제, 건드리지 말라고 한 것.",
+        "- 지금 지시만 판정합니다. 앞 대화는 지금 지시가 무엇을 가리키는지 이해하는 데만 쓰고, 이미 끝난 앞 지시는 판정하지 않습니다.",
+        "- 지금 지시에 [일하는 중 추가 지시]가 있으면 원래 지시와 함께 판정하고, 둘이 충돌하면 추가 지시를 따릅니다.",
+        "- 코드 스타일·이름·품질은 판정하지 않고, 전체 리뷰도 하지 않습니다.",
+        "- 파일에서 결과를 볼 수 없는 부분만 팀원 보고를 믿습니다.",
+        "- 보고가 길어 가운데가 생략됐다고 표시돼 있어도, 그것만으로 ok:false로 답하지 않습니다. 보고가 잘렸다·빠졌다고 판정하지 말고 파일 내용으로 판정합니다.",
+        "- 지시한 것이 빠졌거나 일부만 됐거나 다르면, 또는 하지 말라고 한 것을 했으면 ok:false로 답합니다.",
+        "- reason에는 무엇이 빠졌거나 다른지와 어떻게 고칠지를 팀원에게 주는 구체적인 지시로 씁니다(가능하면 파일 이름과 정확한 문구까지).",
+        "- 설명이나 코드 블록 표시 없이 JSON 객체 하나만 출력합니다:",
         "{\"ok\":true}",
-        "{\"ok\":false,\"reason\":\"<what is missing or different, as a concrete instruction to the teammate>\"}",
+        "{\"ok\":false,\"reason\":\"<빠졌거나 다른 점, 팀원에게 주는 구체적인 지시로>\"}",
         "",
-        "## Lead's instruction to the teammate",
-        &clip(instruction, MAX_INSTRUCTION_CHARS),
-        "",
-        "## Teammate's report",
-        &clip(report, MAX_REPORT_CHARS),
     ]
-    .join("\n")
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let earlier_text = earlier_conversation(earlier);
+    if !earlier_text.is_empty() {
+        lines.extend(["## 앞 대화 (참고용 — 판정하지 않음)".to_string(), earlier_text, String::new()]);
+    }
+    lines.extend(["## 지금 지시 (이것만 판정)".to_string(), clip(instruction, MAX_INSTRUCTION_CHARS), String::new(), "## 팀원 보고".to_string()]);
+    if report.trim().chars().count() > MAX_REPORT_CHARS {
+        lines.push("(보고가 길어 앞부분과 끝부분만 보냄 — 가운데 생략은 보내는 쪽에서 줄인 것이므로 잘린 것을 문제로 보지 않는다)".to_string());
+    }
+    lines.push(clip_middle(report, MAX_REPORT_CHARS));
+    lines.join("\n")
 }
 
 /// Haiku의 판정
@@ -148,7 +238,7 @@ pub enum Verdict {
     Ok,
     /// 어긋남 (총괄에게 전할 이유)
     Problem(String),
-    /// 읽을 수 없는 응답 (JSON이 아님·ok가 불리언이 아님·이유 없는 ok:false) — 아무것도 전하지 않는다
+    /// 읽을 수 없는 응답 (JSON이 아님·ok가 불리언이 아님·이유 없는 ok:false) — "확인하지 못함"으로 전한다
     Unclear,
 }
 
@@ -169,14 +259,13 @@ pub fn parse_verdict(output: &str) -> Verdict {
     }
 }
 
-/// 총괄에게 보낼 결과 글. reason이 있으면 어긋남, 없으면 지시대로 됨. label: 팀원을 가리키는 짧은 이름(지시의 첫 줄)
-pub fn verdict_note(label: &str, reason: Option<&str>) -> String {
-    let who = if label.trim().is_empty() { "the teammate".to_string() } else { format!("teammate `{}`", clip(label, 80)) };
+/// 총괄에게 보낼 결과 글. reason이 있으면 어긋남, 없으면 지시대로 됨. 글은 그 팀원의 도구 결과·종료 알림과 함께 전달되므로 팀원을 가리키지 않는다
+pub fn verdict_note(reason: Option<&str>) -> String {
     match reason {
         Some(r) => format!(
-            "AIWorkspace check of {who} (a separate Haiku session compared your instruction with the actual files): the work does NOT match your instruction. Missing or different: {r}\nIf you agree, re-instruct this teammate with SendMessage to fix exactly this; otherwise decide yourself."
+            "AIWorkspace 작업 검사(별도 Haiku 세션이 총괄의 지시와 실제 파일을 비교함): 이 팀원의 작업이 지시와 다릅니다. 빠졌거나 다른 점: {r}\n동의하면 SendMessage로 이 팀원에게 정확히 이것만 고치도록 다시 지시하고, 아니면 직접 판단하세요."
         ),
-        None => format!("AIWorkspace check of {who} (a separate Haiku session compared your instruction with the actual files): the work matches your instruction."),
+        None => "AIWorkspace 작업 검사(별도 Haiku 세션이 총괄의 지시와 실제 파일을 비교함): 이 팀원의 작업은 지시대로 됐습니다.".to_string(),
     }
 }
 
@@ -331,27 +420,79 @@ pub fn run_hook() {
     }
 }
 
-/// SubagentStop: member 팀원이면 Haiku로 확인해 결과를 적는다. 출력은 항상 빈 객체(팀원은 그대로 끝난다)
+/// 확인하지 못했을 때 총괄에게 보낼 글
+pub fn failure_note(reason: &str) -> String {
+    format!("AIWorkspace가 이 팀원의 작업을 검사하지 못했습니다(이유: {}). 필요하면 직접 확인하세요.", clip(reason, 200))
+}
+
+/// SubagentStop: member 팀원이면 Haiku로 확인해 결과를 적는다. 출력은 항상 빈 객체(팀원은 그대로 끝난다).
+/// agent_id를 안 뒤에 확인이 실패하면 "확인하지 못함" 글을 대신 적는다
 fn check_and_store(raw: &str, dir: &Path) -> Result<String, String> {
+    check_with(raw, dir, run_haiku)
+}
+
+/// `check_and_store`의 본체. run: 프롬프트와 작업 폴더로 Haiku 응답을 얻는 함수 (시험에서 바꿔 끼운다)
+fn check_with(raw: &str, dir: &Path, run: impl Fn(&str, &Path) -> Result<String, String>) -> Result<String, String> {
     let input: Value = serde_json::from_str(raw).map_err(|e| format!("입력 해석 실패: {e}"))?;
     if !should_check(&input) {
         return Ok("{}".into());
     }
     let agent_id = input.get("agent_id").and_then(Value::as_str).filter(|id| safe_id(id)).ok_or("agent_id 없음")?;
-    let path = input.get("agent_transcript_path").and_then(Value::as_str).ok_or("agent_transcript_path 없음")?;
-    let transcript = std::fs::read_to_string(expand_home(path)).map_err(|e| format!("대화 기록을 읽지 못함: {e}"))?;
-    let instruction = latest_instruction(&transcript).ok_or("총괄의 지시를 찾지 못함")?;
-    let report = input.get("last_assistant_message").and_then(Value::as_str).unwrap_or("");
-    let cwd = input.get("cwd").and_then(Value::as_str).map(PathBuf::from).filter(|p| p.is_dir()).or_else(|| std::env::current_dir().ok()).ok_or("작업 폴더 없음")?;
-    let output = run_haiku(&build_check_prompt(&instruction, report), &cwd)?;
-    let label = instruction_label(&instruction);
-    // 읽을 수 없는 응답이면 아무것도 전하지 않는다
-    match parse_verdict(&output) {
-        Verdict::Ok => store_note(dir, agent_id, &verdict_note(&label, None))?,
-        Verdict::Problem(reason) => store_note(dir, agent_id, &verdict_note(&label, Some(&reason)))?,
-        Verdict::Unclear => return Err("확인 결과를 읽지 못함".into()),
+    if let Err(e) = verify(&input, agent_id, dir, &run) {
+        let _ = store_note(dir, agent_id, &failure_note(failure_reason(&e)));
+        return Err(e);
     }
     Ok("{}".into())
+}
+
+/// 실패 문구를 총괄에게 알릴 사유로 분류한다 (로컬·원격 공통)
+pub fn failure_reason(e: &str) -> &'static str {
+    if e.contains("시간 초과") {
+        "시간 초과"
+    } else if e.contains("대화 기록") || e.contains("지시를 찾지") {
+        "팀원 대화 기록을 읽지 못함"
+    } else if e.contains("해석하지") {
+        "검사 결과를 해석하지 못함"
+    } else {
+        "검사를 실행하지 못함"
+    }
+}
+
+/// 팀원 대화 기록과 훅 입력으로 Haiku 확인 프롬프트를 만든다 (로컬·원격 공통)
+pub fn prompt_from_transcript(input: &Value, transcript: &str) -> Result<String, String> {
+    let mut turns = conversation_turns(transcript);
+    let (instruction, _) = turns.pop().ok_or("총괄의 지시를 찾지 못함")?;
+    let report = input.get("last_assistant_message").and_then(Value::as_str).unwrap_or("");
+    Ok(build_check_prompt(&turns, &instruction, report))
+}
+
+/// Haiku 응답을 총괄에게 보낼 결과 글로 (읽을 수 없는 응답은 Err) (로컬·원격 공통)
+pub fn note_from_output(output: &str) -> Result<String, String> {
+    match parse_verdict(output) {
+        Verdict::Ok => Ok(verdict_note(None)),
+        Verdict::Problem(reason) => Ok(verdict_note(Some(&reason))),
+        Verdict::Unclear => Err("확인 결과를 해석하지 못함".into()),
+    }
+}
+
+/// 훅 입력에서 검사할 팀원의 안전한 agent_id
+pub fn check_agent_id(input: &Value) -> Result<&str, &'static str> {
+    input.get("agent_id").and_then(Value::as_str).filter(|id| safe_id(id)).ok_or("agent_id 없음")
+}
+
+/// 24시간이 지난 결과 파일을 지울 시간 (로컬·원격 공통)
+pub const STALE_SECS: u64 = STALE_AFTER.as_secs();
+
+/// Haiku 확인 시간 제한 (로컬·원격 공통)
+pub const CHECK_TIMEOUT_SECS: u64 = CHECK_TIMEOUT.as_secs();
+
+fn verify(input: &Value, agent_id: &str, dir: &Path, run: &impl Fn(&str, &Path) -> Result<String, String>) -> Result<(), String> {
+    let path = input.get("agent_transcript_path").and_then(Value::as_str).ok_or("agent_transcript_path 없음")?;
+    let transcript = std::fs::read_to_string(expand_home(path)).map_err(|e| format!("대화 기록을 읽지 못함: {e}"))?;
+    let prompt = prompt_from_transcript(input, &transcript)?;
+    let cwd = input.get("cwd").and_then(Value::as_str).map(PathBuf::from).filter(|p| p.is_dir()).or_else(|| std::env::current_dir().ok()).ok_or("작업 폴더 없음")?;
+    let output = run(&prompt, &cwd)?;
+    store_note(dir, agent_id, &note_from_output(&output)?)
 }
 
 /// PostToolUse·UserPromptSubmit: 끝난 팀원의 확인 결과가 있으면 총괄 대화에 넣는다

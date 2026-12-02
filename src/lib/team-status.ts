@@ -1,7 +1,6 @@
 // 팀(총괄 + 팀원) 실시간 상태 계산. 스트림 이벤트를 하나씩 넣으면 팀원별 역할·모델·상태·쉬운 말 활동이 나온다.
 // 순수 함수·클래스만 두고 화면·저장은 다루지 않는다 (src/lib/backend/claude-stream.ts가 호출).
 
-export type TeamAccess = "member" | "reviewer";
 /** waiting=허락 대기, waking=끝난 팀원을 깨우는 중, stopped=끝내지 못하고 멈춤 (총괄이 TaskStop으로 세웠거나 새 지시로 바뀌었거나 알림 없이 실행이 끝남 — done·error와는 다르다) */
 export type TeamState = "idle" | "waking" | "working" | "waiting" | "done" | "error" | "stopped";
 
@@ -14,7 +13,6 @@ export interface TeamMember {
   of?: string;
   /** 총괄이 지은 역할 이름 (description의 `:` 앞부분) */
   role: string;
-  access: TeamAccess;
   /** 맡은 일 한 줄 (description의 `:` 뒷부분) */
   title: string;
   state: TeamState;
@@ -83,16 +81,15 @@ export function friendlyActivity(name: string, input: Record<string, unknown> = 
 export const WAITING_ACTIVITY = "허락을 기다리는 중";
 export const THINKING_ACTIVITY = "생각 정리하는 중";
 
-/** `Agent` 호출의 description("역할 이름: 할 일")과 subagent_type에서 역할·제목·권한 등급을 뽑는다 */
-export function parseAgentCall(input: Record<string, unknown>): { role: string; title: string; access: TeamAccess } {
+/** `Agent` 호출의 description("역할 이름: 할 일")과 subagent_type에서 역할·제목을 뽑는다 */
+export function parseAgentCall(input: Record<string, unknown>): { role: string; title: string } {
   const description = String(input.description ?? "").trim();
   const type = String(input.subagent_type ?? "").trim();
-  const access: TeamAccess = type === "reviewer" ? "reviewer" : "member";
   const colon = description.search(/[:：]/);
   if (colon > 0) {
-    return { role: description.slice(0, colon).trim(), title: description.slice(colon + 1).trim(), access };
+    return { role: description.slice(0, colon).trim(), title: description.slice(colon + 1).trim() };
   }
-  return { role: type || description || "팀원", title: description, access };
+  return { role: type || description || "팀원", title: description };
 }
 
 /** Agent 도구 결과에서 팀원 식별자(agentId)를 뽑는다 — user 이벤트의 tool_use_result 또는 결과 글 */
@@ -126,7 +123,6 @@ export interface TeamSeed {
   /** 처음 `Agent`를 부른 tool_use id (재개돼도 이 id로 이벤트가 온다) */
   id: string;
   role: string;
-  access: TeamAccess;
   title: string;
   agentId: string;
 }
@@ -135,7 +131,6 @@ export interface TeamSeed {
 export interface TeamKnown {
   /** 스레드 이름 (번호 포함) */
   name: string;
-  access: TeamAccess;
   model?: string;
   /** 처음 `Agent`를 부른 tool_use id (스레드에 저장된 값) */
   toolUseId?: string;
@@ -241,7 +236,6 @@ export function createTeamTracker(seeds: TeamSeed[] = [], root = "", known: Reco
             of: root,
             ...(target ? (target.name ? { name: target.name } : {}) : { name: old?.name }),
             role,
-            access: target ? target.access : (old?.access ?? "member"),
             title: summary || `${target?.title || old?.name || role} (이어서)`,
             state: "waking",
             activity: "깨우는 중",

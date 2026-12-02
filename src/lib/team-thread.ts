@@ -2,7 +2,7 @@
 // (팀원의 도구 기록·중간 글·스트림 원문은 저장하지 않는다. 순수 함수 — node로 직접 테스트 가능)
 
 import type { TeamLink, TeamSummary } from "./types";
-import { numberRoles, teamStateLabel, type TeamAccess, type TeamMember } from "./team-status.ts";
+import { numberRoles, teamStateLabel, type TeamMember } from "./team-status.ts";
 
 export const THREAD_MAX_MESSAGES = 200;
 export const MESSAGE_MAX_CHARS = 8000;
@@ -27,7 +27,6 @@ export interface TeamMessage {
 }
 
 export interface TeamThread {
-  access: TeamAccess;
   /** 이 팀원을 다시 깨울 때 쓰는 식별자 */
   agentId?: string;
   /** 처음 `Agent`를 부른 tool_use id — 깨울 때 팀원 이벤트를 알아보는 데 쓴다 */
@@ -52,8 +51,8 @@ export const EMPTY_TEAM_CHAT: TeamChatData = { threads: {} };
 
 const clipText = (text: string) => (text.length > MESSAGE_MAX_CHARS ? `${text.slice(0, MESSAGE_MAX_CHARS)}…` : text);
 
-function withMessages(data: TeamChatData, role: string, access: TeamAccess, add: TeamMessage[], patch: Partial<TeamThread> = {}): TeamChatData {
-  const old = data.threads[role] ?? { access, readAt: "", draft: "", messages: [] };
+function withMessages(data: TeamChatData, role: string, add: TeamMessage[], patch: Partial<TeamThread> = {}): TeamChatData {
+  const old = data.threads[role] ?? { readAt: "", draft: "", messages: [] };
   const messages = [...old.messages, ...add].slice(-THREAD_MAX_MESSAGES);
   return { ...data, threads: { ...data.threads, [role]: { ...old, ...patch, messages } } };
 }
@@ -71,7 +70,7 @@ export function recordTeamRun(
   members.forEach((m, i) => {
     const name = names[i];
     const status: "done" | "error" | "working" | "stopped" = m.state === "error" ? "error" : m.state === "done" ? "done" : m.state === "stopped" ? "stopped" : "working";
-    summaries.push({ role: name, of: name, access: m.access, title: m.title, status, model: m.model, toolCount: m.toolCount, ...(m.startedAt ? { startedAt: m.startedAt } : {}), ...(m.endedAt ? { endedAt: m.endedAt } : {}) });
+    summaries.push({ role: name, of: name, title: m.title, status, model: m.model, toolCount: m.toolCount, ...(m.startedAt ? { startedAt: m.startedAt } : {}), ...(m.endedAt ? { endedAt: m.endedAt } : {}) });
     const add: TeamMessage[] = [];
     if (m.mission) add.push({ id: ctx.newId(), from: "lead", content: clipText(m.mission), createdAt: ctx.now });
     const reportId = ctx.newId();
@@ -84,7 +83,7 @@ export function recordTeamRun(
       files: m.files.length ? m.files.slice(0, 20) : undefined,
       status: status === "error" ? "error" : "done",
     });
-    next = withMessages(next, name, m.access, add, { agentId: m.agentId, toolUseId: m.of ?? m.id, leadSessionId: ctx.leadSessionId, lastModel: m.model });
+    next = withMessages(next, name, add, { agentId: m.agentId, toolUseId: m.of ?? m.id, leadSessionId: ctx.leadSessionId, lastModel: m.model });
     links.push({ role: name, messageId: reportId, text: `${name} — ${m.title || "작업"} ${status === "error" ? "실패" : status === "stopped" ? teamStateLabel("stopped") : "완료"}` });
   });
   return { data: next, summaries, links };
@@ -92,8 +91,7 @@ export function recordTeamRun(
 
 /** 사용자가 팀원에게 직접 보낸 말 */
 export function addUserMessage(data: TeamChatData, role: string, id: string, content: string, now: string): TeamChatData {
-  const access = data.threads[role]?.access ?? "member";
-  return withMessages(data, role, access, [{ id, from: "user", content: clipText(content), createdAt: now }], { draft: "" });
+  return withMessages(data, role, [{ id, from: "user", content: clipText(content), createdAt: now }], { draft: "" });
 }
 
 /** 전달 결과(팀원의 답 또는 실패 안내)를 스레드에 더한다 */
@@ -103,8 +101,7 @@ export function addRelayReply(
   reply: Omit<TeamMessage, "from">,
   patch: Partial<Pick<TeamThread, "agentId" | "toolUseId" | "leadSessionId" | "lastModel">> = {},
 ): TeamChatData {
-  const access = data.threads[role]?.access ?? "member";
-  return withMessages(data, role, access, [{ ...reply, from: "member", content: clipText(reply.content) }], patch);
+  return withMessages(data, role, [{ ...reply, from: "member", content: clipText(reply.content) }], patch);
 }
 
 /** 역할을 지울 때 그 역할의 스레드("개발 담당", "개발 담당 2" …)를 함께 지운다 */

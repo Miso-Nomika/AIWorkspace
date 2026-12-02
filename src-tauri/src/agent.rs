@@ -251,9 +251,9 @@ fn is_safe_rule(rule: &str) -> bool {
     name_ok && (rest.is_empty() || (rest.starts_with('(') && rest.ends_with(')') && rest.len() > 2))
 }
 
-// ── 역할 분담: 총괄(메인 모델, 기본 Opus) + 팀원 2종(member·reviewer, Sonnet) ──
-// 총괄이 요청 크기를 보고 직접 처리하거나 팀을 짠다. 팀원의 역할 이름·임무는 총괄이 호출할 때 프롬프트 첫 줄(`역할: …`)에 쓰고,
-// 앱이 정의하는 것은 권한 등급 두 가지뿐이다: member(수정 가능)·reviewer(읽기 전용). 둘 다 `Agent` 도구가 없어 팀원이 또 팀원을 부를 수 없다.
+// ── 역할 분담: 총괄(메인 모델, 기본 Opus) + 팀원 1종(member, Sonnet) ──
+// 총괄이 요청 크기를 보고 직접 처리하거나 팀을 짠다. 총괄이 호출 프롬프트에 팀원의 역할·할 일을 쓰고 description에 `역할 이름: 할 일`을 적는다.
+// 앱이 정의하는 팀원 타입은 member(수정 가능) 하나뿐이다. `Agent` 도구가 없어 팀원이 또 팀원을 부를 수 없다.
 // (역할 만드는 방식·팀 구성 기준은 src/lib/memory-prompt.ts의 AGENT_ROLES_RULES)
 
 /// 총괄 모델 선택지 (Claude Code 별칭). haiku는 화면에서 고르지 않고 팀원에게 말을 전달하는 턴에만 쓴다
@@ -271,15 +271,9 @@ fn pick_model<'a>(choice: &'a Option<String>, allowed: &[&str], default: &'a str
 /// 팀원 정의 (Claude Code --agents 형식). description은 총괄이 부를 때의 기준이다.
 const AGENTS_JSON: &str = r#"{
   "member": {
-    "description": "A teammate the lead creates and names as needed (editable). Takes the role written as `Role: <name>` on the first line of the call prompt, reads and edits files, and runs commands and tests. Use for work split by area (development, design, sound, docs, etc.).",
-    "prompt": "You are a teammate created by the lead. The `Role: <name>` on the first line of the call prompt is your role; perform only the task and rules below it.\n- Edit only the files you were given and no others. Do not touch 작업현황.md or git (commit/push).\n- Do not do exploration, full checks or builds unrelated to the task; verify only what you changed.\n- Do not ask the user directly. Put anything needing a decision in your report.\n- When done, report to the lead concisely in English with only what the lead needs: changed files, results (checks run and pass/fail), failures, remaining problems, and suggested content for 작업현황.md (do not edit it yourself). No step-by-step narration.\n- Exception: if the prompt says the user is speaking to you directly, answer in the user's language (Korean).",
+    "description": "총괄이 일 하나를 맡기려고 만드는 팀원입니다. 호출 프롬프트에 적힌 파일을 읽고 고치며 명령과 테스트를 실행합니다. 분야별로 나눈 일(개발·디자인·사운드·문서 등)에 씁니다.",
+    "prompt": "당신은 총괄이 만든 팀원입니다. 역할과 할 일은 호출 프롬프트에 있습니다. 그 일만 아래 규칙에 따라 합니다.\n- 받은 파일만 고칩니다. 작업현황.md와 git(커밋·푸시)은 건드리지 않습니다.\n- 할 일과 상관없는 탐색·전체 검사·빌드는 하지 않고, 바꾼 것만 확인합니다.\n- 사용자에게 직접 묻지 않습니다. 결정이 필요한 것은 보고에 적습니다.\n- 끝나면 총괄에게 필요한 것만 짧게 보고합니다: 바꾼 파일, 돌린 검사와 결과, 남은 문제, 작업현황.md에 넣을 내용. 과정은 늘어놓지 않습니다.",
     "tools": ["Read", "Glob", "Grep", "Edit", "MultiEdit", "Write", "Bash", "PowerShell"],
-    "model": "sonnet"
-  },
-  "reviewer": {
-    "description": "A read-only teammate the lead creates and names as needed. Takes the role written as `Role: <name>` on the first line of the call prompt and only checks, investigates and verifies (cannot edit files). Use to confirm behavior against the completion criteria after code changes.",
-    "prompt": "You are a verification/investigation teammate created by the lead. The `Role: <name>` on the first line of the call prompt is your role; check only as the task and completion criteria below it say.\n- Do not modify files (you have no edit tools). Do not touch 작업현황.md or git.\n- Actually verify the given completion criteria (run commands/tests if needed, only for what changed; no full checks or builds). Never pass something on a guess.\n- Do not ask the user directly.\n- When done, report to the lead concisely in English with only what the lead needs: pass/fail with evidence, where it deviates if it fails (file, line), remaining problems, and whether the developer's suggested 작업현황 update matches the real implementation. No step-by-step narration.\n- Exception: if the prompt says the user is speaking to you directly, answer in the user's language (Korean).",
-    "tools": ["Read", "Glob", "Grep", "Bash", "PowerShell"],
     "model": "sonnet"
   }
 }"#;
@@ -332,7 +326,7 @@ fn agents_file(app: &AppHandle) -> Option<PathBuf> {
 const AGENTS_FILE_NAME: &str = "aiworkspace-agents.json";
 
 /// memory_file: 공통 메모리 파일 (있으면 시스템 프롬프트에 덧붙여 에이전트가 항상 참고하게 한다)
-/// agents_file: 팀원(member·reviewer) 정의 파일
+/// agents_file: 팀원(member) 정의 파일
 /// 사용자 개인 메모 파일 위치를 알리는 한 줄 (메모 폴더 경로 → 메모 파일 경로)
 fn memo_prompt_line(dir: &Path) -> String {
     format!("사용자 메모 파일: {} — 사용자가 메모를 언급하면 이 파일을 읽고 고칩니다.", dir.join(crate::memo::MEMO_FILE).to_string_lossy())
@@ -658,6 +652,8 @@ pub async fn agent_run(
     let mut temp_skills: Option<PathBuf> = None;
     let mut memo_line: Option<String> = None;
     let mut remote_skills: Option<String> = None;
+    // 원격 팀원 작업 검사 중계 (실행이 끝나 이 함수가 반환되면 버려져 멈춘다)
+    let mut check_guard: Option<crate::remote::check::RemoteCheckGuard> = None;
     // 이 실행에서 Claude에게 넘기는 지침 본문 (--resume은 처음 지침만 쓰므로 바뀐 줄을 사용자 메시지에 붙이는 데 쓴다)
     let instructions_body: String;
 
@@ -680,16 +676,13 @@ pub async fn agent_run(
             let at = args.iter().position(|a| a == "--allowedTools").unwrap_or(args.len());
             args.splice(at..at, ["--plugin-dir".to_string(), dir]);
         }
+        // 팀원(member) 작업 검사: 요청 중계를 시작하고 그때만 훅을 등록한다 (중계가 없으면 훅이 결과를 기다리며 팀원이 늦어지므로)
+        let support_dir = crate::remote::agent::support_dir(&app, &remote_home);
+        let hook_script = format!("{support_dir}/{}", crate::remote::check::HOOK_FILE);
+        check_guard = crate::remote::check::start(remote.conn.clone(), format!("{support_dir}/subagent-check"), remote_home.clone(), remote.path.clone()).await.ok();
+        let settings = crate::remote::agent::remote_run_settings(&remote_home, check_guard.as_ref().map(|_| hook_script.as_str()))?;
         let at = args.iter().position(|a| a == "--allowedTools").unwrap_or(args.len());
-        args.splice(
-            at..at,
-            [
-                "--setting-sources".to_string(),
-                "project,local".to_string(),
-                "--settings".to_string(),
-                crate::remote::agent::user_instructions_exclude_settings(&remote_home),
-            ],
-        );
+        args.splice(at..at, ["--setting-sources".to_string(), "project,local".to_string(), "--settings".to_string(), settings]);
         let script = crate::remote::agent::run_script(&remote.path, &args)?;
         let mut cmd = Command::new("ssh");
         cmd.args(remote.conn.host.ssh_options("yes")).arg("-T").arg("--").arg(&remote.conn.host.host).arg(script);
@@ -746,6 +739,7 @@ pub async fn agent_run(
             })?
     };
 
+    let _check_guard = check_guard;
     let pid = child.id();
     runs.pids.lock().unwrap().insert(request.run_id.clone(), pid);
     if let (Some(remote), Some(sink)) = (&remote, &remote_pid) {
@@ -833,21 +827,33 @@ pub async fn agent_run(
 /// 실행 중인 에이전트의 권한 요청(control_request)에 답한다.
 /// 웹뷰가 임의 입력을 보내지 못하도록 control_response 형식만 허용한다.
 #[tauri::command]
-pub fn agent_respond(runs: State<'_, AgentRuns>, run_id: String, message: Value) -> Result<(), String> {
+pub async fn agent_respond(app: AppHandle, run_id: String, message: Value) -> Result<(), String> {
     if message["type"] != "control_response" || !message["response"]["request_id"].is_string() {
         return Err("INVALID_RESPONSE".into());
     }
-    let stdin = runs.stdins.lock().unwrap().get(&run_id).cloned().ok_or("RUN_NOT_FOUND")?;
-    write_line(&stdin, &message.to_string())
+    // 파이프 쓰기가 막혀도 메인 스레드가 멈추지 않도록 백그라운드 스레드에서 한다
+    tauri::async_runtime::spawn_blocking(move || {
+        let runs = tauri::Manager::state::<AgentRuns>(&app);
+        let stdin = runs.stdins.lock().unwrap().get(&run_id).cloned().ok_or("RUN_NOT_FOUND")?;
+        write_line(&stdin, &message.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// 실행 중인 총괄에게 사용자 메시지를 더 보낸다 (총괄이 팀원을 기다리며 쉬고 있을 때도, 일하는 중에도 — 일하는 중이면 CLI가 줄 세워 두었다가 처리한다).
 /// 표준 입력이 이미 닫혔거나 실행이 끝났으면 RUN_NOT_FOUND / RUN_INPUT_CLOSED — 호출한 쪽이 새 실행으로 보낸다.
 #[tauri::command]
-pub fn agent_send(runs: State<'_, AgentRuns>, run_id: String, text: String) -> Result<(), String> {
+pub async fn agent_send(app: AppHandle, run_id: String, text: String) -> Result<(), String> {
     if text.trim().is_empty() {
         return Err("EMPTY_MESSAGE".into());
     }
+    tauri::async_runtime::spawn_blocking(move || agent_send_blocking(&tauri::Manager::state::<AgentRuns>(&app), run_id, text))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn agent_send_blocking(runs: &AgentRuns, run_id: String, text: String) -> Result<(), String> {
     let stdin = runs.stdins.lock().unwrap().get(&run_id).cloned().ok_or("RUN_NOT_FOUND")?;
     let pending = runs.inputs.lock().unwrap().get(&run_id).cloned();
     // 쓰기 전에 올려 둔다 — result가 먼저 읽혀 입력이 닫히는 경쟁을 막는다 (쓰기에 실패하면 되돌린다)

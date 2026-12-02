@@ -72,6 +72,7 @@ async function runSync() {
   if (!settings.folder || !device) {
     setState({ status: "disabled", message: null, devices: 0 });
   } else {
+    const before = state;
     setState({ status: "syncing" });
     try {
       const snapshots = await desktop.memorySyncPull(settings.folder);
@@ -114,10 +115,15 @@ async function runSync() {
       });
     } catch (error) {
       const code = error instanceof Error ? error.message : String(error);
-      setState({
-        status: code === "SYNC_FOLDER_UNAVAILABLE" ? "offline" : "error",
-        message: errorMessage(error),
-      });
+      if (code === "SYNC_BUSY") {
+        // 이전 동기화가 아직 끝나지 않아 건너뜀 — 오류가 아니므로 이전 상태로 되돌린다
+        setState({ status: before.status === "syncing" ? "idle" : before.status });
+      } else {
+        setState({
+          status: code === "SYNC_FOLDER_UNAVAILABLE" ? "offline" : "error",
+          message: errorMessage(error),
+        });
+      }
     }
   }
 

@@ -13,6 +13,7 @@ use serde::Serialize;
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::AppHandle;
 
 /// 공통 메모리 전용 폴더 이름 (사용자가 고른 폴더 안에 자동으로 만든다. 이미 있으면 대소문자가 달라도 그대로 쓴다)
@@ -117,20 +118,61 @@ fn write_snapshot(dir: &Path, prefix: &str, device_id: &str, snapshot: &Value) -
     fs::rename(&tmp, &target).map_err(|e| e.to_string())
 }
 
+/// 종류별 "진행 중" 표시. Drive 폴더(FUSE)가 막히면 IO가 끝없이 걸리므로, 이전 호출이 끝나기 전의 새 호출은 건너뛴다.
+static MEMORY_BUSY: AtomicBool = AtomicBool::new(false);
+static MUSIC_BUSY: AtomicBool = AtomicBool::new(false);
+static HOME_BUSY: AtomicBool = AtomicBool::new(false);
+
+/// 진행 중 표시를 잡고, 벗어나면(패닉 포함) 풀어 준다
+struct BusyGuard(&'static AtomicBool);
+
+impl BusyGuard {
+    fn acquire(flag: &'static AtomicBool) -> Result<Self, String> {
+        if flag.swap(true, Ordering::SeqCst) {
+            return Err("SYNC_BUSY".into());
+        }
+        Ok(Self(flag))
+    }
+}
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// 블로킹 IO를 백그라운드 스레드에서 돌린다 (동기 명령은 GTK 메인 스레드에서 돌아 막히면 창 전체가 멈춘다).
+/// 이미 같은 종류가 진행 중이면 SYNC_BUSY(건너뜀)로 곧바로 돌아간다.
+async fn run_sync<T: Send + 'static>(flag: &'static AtomicBool, job: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
+    let guard = BusyGuard::acquire(flag)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = guard;
+        job()
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 /// 동기화 폴더의 모든 기기 메모리 스냅샷을 읽는다.
 #[tauri::command]
-pub fn memory_sync_pull(app: AppHandle, folder: String) -> Result<Vec<Value>, String> {
-    let root = configured_folder(&app, &folder)?;
-    let dir = sync_dir(&root)?;
-    migrate_legacy(&root, &dir);
-    Ok(read_snapshots(&dir, SNAPSHOT_PREFIX))
+pub async fn memory_sync_pull(app: AppHandle, folder: String) -> Result<Vec<Value>, String> {
+    run_sync(&MEMORY_BUSY, move || {
+        let root = configured_folder(&app, &folder)?;
+        let dir = sync_dir(&root)?;
+        migrate_legacy(&root, &dir);
+        Ok(read_snapshots(&dir, SNAPSHOT_PREFIX))
+    })
+    .await
 }
 
 /// 이 기기의 메모리 스냅샷을 쓴다.
 #[tauri::command]
-pub fn memory_sync_push(app: AppHandle, folder: String, device_id: String, snapshot: Value) -> Result<(), String> {
-    let root = configured_folder(&app, &folder)?;
-    write_snapshot(&sync_dir(&root)?, SNAPSHOT_PREFIX, &device_id, &snapshot)
+pub async fn memory_sync_push(app: AppHandle, folder: String, device_id: String, snapshot: Value) -> Result<(), String> {
+    run_sync(&MEMORY_BUSY, move || {
+        let root = configured_folder(&app, &folder)?;
+        write_snapshot(&sync_dir(&root)?, SNAPSHOT_PREFIX, &device_id, &snapshot)
+    })
+    .await
 }
 
 /// 음악 목록 스냅샷 파일 접두사: music-<기기ID>.json (링크·제목·곡별 음량만 — 음원 파일은 올리지 않는다)
@@ -138,16 +180,22 @@ const MUSIC_PREFIX: &str = "music-";
 
 /// 동기화 폴더의 모든 기기 음악 목록 스냅샷을 읽는다.
 #[tauri::command]
-pub fn music_sync_pull(app: AppHandle, folder: String) -> Result<Vec<Value>, String> {
-    let root = configured_folder(&app, &folder)?;
-    Ok(read_snapshots(&sync_dir(&root)?, MUSIC_PREFIX))
+pub async fn music_sync_pull(app: AppHandle, folder: String) -> Result<Vec<Value>, String> {
+    run_sync(&MUSIC_BUSY, move || {
+        let root = configured_folder(&app, &folder)?;
+        Ok(read_snapshots(&sync_dir(&root)?, MUSIC_PREFIX))
+    })
+    .await
 }
 
 /// 이 기기의 음악 목록 스냅샷을 쓴다.
 #[tauri::command]
-pub fn music_sync_push(app: AppHandle, folder: String, device_id: String, snapshot: Value) -> Result<(), String> {
-    let root = configured_folder(&app, &folder)?;
-    write_snapshot(&sync_dir(&root)?, MUSIC_PREFIX, &device_id, &snapshot)
+pub async fn music_sync_push(app: AppHandle, folder: String, device_id: String, snapshot: Value) -> Result<(), String> {
+    run_sync(&MUSIC_BUSY, move || {
+        let root = configured_folder(&app, &folder)?;
+        write_snapshot(&sync_dir(&root)?, MUSIC_PREFIX, &device_id, &snapshot)
+    })
+    .await
 }
 
 /// 홈 위젯 스냅샷 파일 접두사: home-<기기ID>.json (위젯 정의·체크 상태·크기·순서·삭제 기록 — 받은 자료와 물가 캐시는 올리지 않는다)
@@ -155,28 +203,42 @@ const HOME_PREFIX: &str = "home-";
 
 /// 동기화 폴더의 모든 기기 홈 위젯 스냅샷을 읽는다.
 #[tauri::command]
-pub fn home_sync_pull(app: AppHandle, folder: String) -> Result<Vec<Value>, String> {
-    let root = configured_folder(&app, &folder)?;
-    Ok(read_snapshots(&sync_dir(&root)?, HOME_PREFIX))
+pub async fn home_sync_pull(app: AppHandle, folder: String) -> Result<Vec<Value>, String> {
+    run_sync(&HOME_BUSY, move || {
+        let root = configured_folder(&app, &folder)?;
+        Ok(read_snapshots(&sync_dir(&root)?, HOME_PREFIX))
+    })
+    .await
 }
 
 /// 이 기기의 홈 위젯 스냅샷을 쓴다.
 #[tauri::command]
-pub fn home_sync_push(app: AppHandle, folder: String, device_id: String, snapshot: Value) -> Result<(), String> {
-    let root = configured_folder(&app, &folder)?;
-    write_snapshot(&sync_dir(&root)?, HOME_PREFIX, &device_id, &snapshot)
+pub async fn home_sync_push(app: AppHandle, folder: String, device_id: String, snapshot: Value) -> Result<(), String> {
+    run_sync(&HOME_BUSY, move || {
+        let root = configured_folder(&app, &folder)?;
+        write_snapshot(&sync_dir(&root)?, HOME_PREFIX, &device_id, &snapshot)
+    })
+    .await
 }
 
 /// 실제로 스냅샷을 두는 폴더 경로 (화면에 보여 준다). 없으면 만든다.
 #[tauri::command]
-pub fn memory_sync_location(app: AppHandle, folder: String) -> Result<String, String> {
-    let root = configured_folder(&app, &folder)?;
-    Ok(sync_dir(&root)?.to_string_lossy().to_string())
+pub async fn memory_sync_location(app: AppHandle, folder: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = configured_folder(&app, &folder)?;
+        Ok(sync_dir(&root)?.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Google Drive 동기화 폴더 후보를 찾는다.
 #[tauri::command]
-pub fn memory_sync_candidates() -> Vec<String> {
+pub async fn memory_sync_candidates() -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(find_sync_candidates).await.map_err(|e| e.to_string())
+}
+
+fn find_sync_candidates() -> Vec<String> {
     let mut found: Vec<PathBuf> = Vec::new();
     let names = ["My Drive", "내 드라이브"];
     #[cfg(windows)]
@@ -316,12 +378,18 @@ fn sync_global(path: Option<PathBuf>, content: Option<&str>) -> Result<Option<St
 /// - 정리: 이전 버전이 ~/.codex/AGENTS.md에 남긴 관리 영역이 있으면 지운다 (나머지 내용은 그대로)
 /// global_markdown: 전역 파일용 (AIWorkspace 밖에서는 학습 태그를 처리할 수 없으므로 학습 지시가 빠진 버전)
 #[tauri::command]
-pub fn memory_export(
+pub async fn memory_export(
     app: AppHandle,
     markdown: String,
     global_markdown: String,
     claude_global: bool,
 ) -> Result<ExportResult, String> {
+    tauri::async_runtime::spawn_blocking(move || export_memory(app, markdown, global_markdown, claude_global))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn export_memory(app: AppHandle, markdown: String, global_markdown: String, claude_global: bool) -> Result<ExportResult, String> {
     let path = export_path(&app)?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;

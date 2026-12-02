@@ -458,20 +458,30 @@ fn make_sink(on_data: Channel<InvokeResponseBody>) -> Sink {
 
 /// 화면을 연결한다. 그 이름표의 셸이 없으면 시작하고(root가 있으면 그 프로젝트 폴더, 없으면 홈 폴더), 보관해 둔 최근 출력을 먼저 보낸다. 셸이 살아 있으면 true
 #[tauri::command]
-pub fn terminal_attach(app: AppHandle, state: State<'_, TerminalState>, key: String, root: Option<String>, cols: u16, rows: u16, on_data: Channel<InvokeResponseBody>) -> Result<bool, String> {
-    if !valid_key(&key) {
-        return Err("INVALID_TERMINAL".into());
-    }
-    let mut guard = state.sessions.lock().unwrap();
-    if !guard.contains_key(&key) {
-        make_room(&mut guard)?;
-        let session = start_session(&app, &state, &key, root.as_deref(), cols, rows)?;
-        guard.insert(key.clone(), session);
-    }
-    let session = guard.get(&key).unwrap();
-    let _ = session.resize(cols, rows);
-    session.set_sink(make_sink(on_data));
-    Ok(session.alive())
+pub async fn terminal_attach(app: AppHandle, key: String, root: Option<String>, cols: u16, rows: u16, on_data: Channel<InvokeResponseBody>) -> Result<bool, String> {
+    // 셸 시작·PTY 쓰기는 막힐 수 있으므로 메인(GTK) 스레드가 아닌 백그라운드 스레드에서 한다
+    blocking(move || {
+        if !valid_key(&key) {
+            return Err("INVALID_TERMINAL".into());
+        }
+        let state = app.state::<TerminalState>();
+        let mut guard = state.sessions.lock().unwrap();
+        if !guard.contains_key(&key) {
+            make_room(&mut guard)?;
+            let session = start_session(&app, &state, &key, root.as_deref(), cols, rows)?;
+            guard.insert(key.clone(), session);
+        }
+        let session = guard.get(&key).unwrap();
+        let _ = session.resize(cols, rows);
+        session.set_sink(make_sink(on_data));
+        Ok(session.alive())
+    })
+    .await
+}
+
+/// 블로킹 작업을 백그라운드 스레드에서 돌린다
+async fn blocking<T: Send + 'static>(job: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(job).await.map_err(|e| e.to_string())?
 }
 
 /// 화면이 사라질 때 연결만 끊는다 (셸은 계속 살아 있다)
@@ -484,37 +494,54 @@ pub fn terminal_detach(state: State<'_, TerminalState>, key: String) {
 
 /// 사용자가 친 글자를 셸에 보낸다
 #[tauri::command]
-pub fn terminal_write(state: State<'_, TerminalState>, key: String, data: String) -> Result<(), String> {
-    match state.sessions.lock().unwrap().get_mut(&key) {
-        Some(s) => s.write(data.as_bytes()),
-        None => Err("TERMINAL_ENDED".into()),
-    }
+pub async fn terminal_write(app: AppHandle, key: String, data: String) -> Result<(), String> {
+    // 글자 순서가 뒤바뀌지 않도록 쓰기를 도착 순서대로 한 번에 하나씩 처리한다 (tokio Mutex는 대기 순서를 지킨다)
+    static WRITE_ORDER: tauri::async_runtime::Mutex<()> = tauri::async_runtime::Mutex::const_new(());
+    let _turn = WRITE_ORDER.lock().await;
+    blocking(move || {
+        let state = app.state::<TerminalState>();
+        let mut guard = state.sessions.lock().unwrap();
+        match guard.get_mut(&key) {
+            Some(s) => s.write(data.as_bytes()),
+            None => Err("TERMINAL_ENDED".into()),
+        }
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn terminal_resize(state: State<'_, TerminalState>, key: String, cols: u16, rows: u16) -> Result<(), String> {
-    match state.sessions.lock().unwrap().get(&key) {
-        Some(s) => s.resize(cols, rows),
-        None => Ok(()),
-    }
+pub async fn terminal_resize(app: AppHandle, key: String, cols: u16, rows: u16) -> Result<(), String> {
+    blocking(move || {
+        let state = app.state::<TerminalState>();
+        let guard = state.sessions.lock().unwrap();
+        match guard.get(&key) {
+            Some(s) => s.resize(cols, rows),
+            None => Ok(()),
+        }
+    })
+    .await
 }
 
 /// 그 이름표의 셸을 끄고 새로 시작한다 ("종료됨 · 다시 시작")
 #[tauri::command]
-pub fn terminal_restart(app: AppHandle, state: State<'_, TerminalState>, key: String, root: Option<String>, cols: u16, rows: u16, on_data: Channel<InvokeResponseBody>) -> Result<bool, String> {
-    if !valid_key(&key) {
-        return Err("INVALID_TERMINAL".into());
-    }
-    let mut guard = state.sessions.lock().unwrap();
-    if let Some(mut old) = guard.remove(&key) {
-        old.kill();
-    }
-    make_room(&mut guard)?;
-    let session = start_session(&app, &state, &key, root.as_deref(), cols, rows)?;
-    session.set_sink(make_sink(on_data));
-    let alive = session.alive();
-    guard.insert(key, session);
-    Ok(alive)
+pub async fn terminal_restart(app: AppHandle, key: String, root: Option<String>, cols: u16, rows: u16, on_data: Channel<InvokeResponseBody>) -> Result<bool, String> {
+    blocking(move || {
+        if !valid_key(&key) {
+            return Err("INVALID_TERMINAL".into());
+        }
+        let state = app.state::<TerminalState>();
+        let mut guard = state.sessions.lock().unwrap();
+        if let Some(mut old) = guard.remove(&key) {
+            old.kill();
+        }
+        make_room(&mut guard)?;
+        let session = start_session(&app, &state, &key, root.as_deref(), cols, rows)?;
+        session.set_sink(make_sink(on_data));
+        let alive = session.alive();
+        guard.insert(key, session);
+        Ok(alive)
+    })
+    .await
 }
 
 #[cfg(test)]

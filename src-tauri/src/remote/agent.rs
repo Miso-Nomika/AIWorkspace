@@ -35,6 +35,22 @@ pub fn user_instructions_exclude_settings(home: &str) -> String {
     serde_json::json!({ "claudeMdExcludes": [format!("{home}/.claude/CLAUDE.md"), format!("{home}/.claude/rules/**")] }).to_string()
 }
 
+/// 원격 실행의 `--settings` 값: 전역 지침 제외(`claudeMdExcludes`)와, 훅 스크립트 경로가 있으면 팀원 작업 검사 훅 세 개를 한 객체로 합친다
+pub fn remote_run_settings(home: &str, hook_script: Option<&str>) -> Result<String, String> {
+    let mut settings: serde_json::Value = serde_json::from_str(&user_instructions_exclude_settings(home)).map_err(|e| e.to_string())?;
+    if let (Some(path), Some(map)) = (hook_script, settings.as_object_mut()) {
+        map.insert("hooks".into(), super::check::hooks_settings(path)?);
+    }
+    Ok(settings.to_string())
+}
+
+/// 원격에 올리는 지원 파일 폴더 `<홈>/.cache/aiworkspace/<기기 id>`
+pub fn support_dir(app: &AppHandle, home: &str) -> String {
+    let device = crate::data::load(app, "device").and_then(|v| v.get("id").and_then(|i| i.as_str().map(String::from))).unwrap_or_else(|| "local".into());
+    let device: String = device.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
+    format!("{}/.cache/aiworkspace/{device}", home.trim_end_matches('/'))
+}
+
 /// 원격 프로세스와 그 하위 프로세스를 모두 종료하는 스크립트 (`ps`의 이 옵션은 Linux·Mac 공통)
 pub fn kill_script(pid: u32) -> String {
     format!(
@@ -58,10 +74,8 @@ pub async fn kill_remote(app: &AppHandle, host_id: &str, pid: u32) {
 /// 돌려주는 값: (공통 메모리 원격 경로, planner 정의 원격 경로, 원격 홈 폴더)
 /// 메모리 파일 이름을 정해 올린다
 pub async fn upload_support_files_named(app: &AppHandle, remote: &RemoteRoot, memory: Option<String>, memory_name: &str, agents_json: Option<(String, String)>) -> Result<(Option<String>, Option<String>, String), String> {
-    let device = crate::data::load(app, "device").and_then(|v| v.get("id").and_then(|i| i.as_str().map(String::from))).unwrap_or_else(|| "local".into());
-    let device: String = device.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
     let home = remote.conn.sftp.canonicalize(".").await.map_err(|e| super::map_sftp_error(&remote.conn, e))?;
-    let dir = format!("{}/.cache/aiworkspace/{device}", home.trim_end_matches('/'));
+    let dir = support_dir(app, &home);
     let made = remote.conn.exec(&format!("mkdir -p -- {}", sh_quote(&dir)?), Duration::from_secs(20)).await?;
     if !made.success() {
         return Err(format!("CONNECTION_FAILED: {}", made.stderr_text().trim()));
@@ -80,6 +94,8 @@ pub async fn upload_support_files_named(app: &AppHandle, remote: &RemoteRoot, me
             Ok::<String, String>(path)
         }
     };
+    // 팀원 작업 검사 훅 스크립트 (원격 훅은 이 스크립트가 요청만 중계한다)
+    put(super::check::HOOK_FILE.to_string(), super::check::HOOK_SH.to_string()).await?;
     let memory_path = match memory {
         Some(text) => Some(put(memory_name.to_string(), text).await?),
         None => None,
