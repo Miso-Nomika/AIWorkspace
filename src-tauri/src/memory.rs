@@ -4,7 +4,7 @@
 //! Linux: rclone mount / google-drive-ocamlfuse / GNOME 온라인 계정 등) 사용자가 고른 폴더 안에
 //! 전용 폴더 .AIWorkspace 를 (없으면) 만들고 그 바로 아래에
 //!   <폴더>/.AIWorkspace/memory-<deviceId>.json
-//! 을 기기마다 하나씩 쓴다. (이전 버전 위치 <폴더>/AIWorkspace/memory/devices/ 의 파일은 처음 동기화할 때 복사해 온다.)
+//! 을 기기마다 하나씩 쓴다.
 //! 각 기기는 자기 파일만 쓰고 다른 기기 파일은 읽기만 하므로
 //! Drive 쪽 쓰기 충돌(사본 생성)이 생기지 않는다. 병합(마지막 수정 우선 + 삭제 기록)은 프런트엔드가 맡는다.
 
@@ -20,10 +20,6 @@ use tauri::AppHandle;
 const DEDICATED_FOLDER: &str = ".AIWorkspace";
 /// 기기별 스냅샷 파일 이름: memory-<deviceId>.json (다른 파일과 섞여도 구분하기 위한 접두사)
 const SNAPSHOT_PREFIX: &str = "memory-";
-/// 이전 버전의 저장 위치 (고른 폴더 기준)
-const LEGACY_SUBDIR: [&str; 3] = ["AIWorkspace", "memory", "devices"];
-const BLOCK_BEGIN: &str = "<!-- AIWorkspace:memory:begin (AIWorkspace가 자동 관리하는 영역입니다. 직접 수정하지 마세요) -->";
-const BLOCK_END: &str = "<!-- AIWorkspace:memory:end -->";
 
 fn is_safe_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
@@ -66,27 +62,6 @@ fn sync_dir(selected: &Path) -> Result<PathBuf, String> {
     let dir = selected.join(DEDICATED_FOLDER);
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     Ok(dir)
-}
-
-/// 이전 버전 위치의 스냅샷을 새 위치로 복사한다 (원본은 지우지 않는다). 새 파일이 없거나 이전 파일이 더 최신일 때만 —
-/// 아직 업데이트하지 않은 다른 PC가 쓴 내용도 이어받는다.
-fn migrate_legacy(selected: &Path, dir: &Path) {
-    let legacy = LEGACY_SUBDIR.iter().fold(selected.to_path_buf(), |p, s| p.join(s));
-    let Ok(entries) = fs::read_dir(&legacy) else { return };
-    let newer = |a: &Path, b: &Path| match (fs::metadata(a).and_then(|m| m.modified()), fs::metadata(b).and_then(|m| m.modified())) {
-        (Ok(a), Ok(b)) => a > b,
-        _ => false,
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-        if !name.ends_with(".json") || name.starts_with('.') {
-            continue;
-        }
-        let target = dir.join(format!("{SNAPSHOT_PREFIX}{name}"));
-        if !target.exists() || newer(&entry.path(), &target) {
-            let _ = fs::copy(entry.path(), &target);
-        }
-    }
 }
 
 /// 폴더 안에서 이름이 `prefix`로 시작하는 모든 기기 스냅샷(JSON)을 읽는다.
@@ -159,7 +134,6 @@ pub async fn memory_sync_pull(app: AppHandle, folder: String) -> Result<Vec<Valu
     run_sync(&MEMORY_BUSY, move || {
         let root = configured_folder(&app, &folder)?;
         let dir = sync_dir(&root)?;
-        migrate_legacy(&root, &dir);
         Ok(read_snapshots(&dir, SNAPSHOT_PREFIX))
     })
     .await
@@ -298,7 +272,6 @@ fn find_sync_candidates() -> Vec<String> {
 #[serde(rename_all = "camelCase")]
 pub struct ExportResult {
     path: String,
-    claude_global: Option<String>,
 }
 
 pub fn export_path(app: &AppHandle) -> Result<PathBuf, String> {
@@ -314,82 +287,15 @@ pub(crate) fn claude_config_dir() -> Option<PathBuf> {
     std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).or_else(|| home_dir().map(|h| h.join(".claude")))
 }
 
-fn claude_global_file() -> Option<PathBuf> {
-    Some(claude_config_dir()?.join("CLAUDE.md"))
-}
-
-/// 이전 버전의 Codex 연동 파일. 지원을 중단했으므로 남아 있는 관리 영역만 지운다.
-fn legacy_codex_global_file() -> Option<PathBuf> {
-    let dir = std::env::var_os("CODEX_HOME").map(PathBuf::from).or_else(|| home_dir().map(|h| h.join(".codex")))?;
-    Some(dir.join("AGENTS.md"))
-}
-
-/// 파일 안의 AIWorkspace 관리 영역(공통 메모리)만 교체(또는 제거)한다. 사용자가 쓴 나머지 내용은 그대로 둔다.
-pub fn apply_managed_block(existing: &str, content: Option<&str>) -> String {
-    apply_block(existing, BLOCK_BEGIN, BLOCK_END, content)
-}
-
-/// begin·end 표시 사이의 관리 영역만 교체(content=None이면 제거)한다. 영역이 없으면 파일 끝에 덧붙인다.
-fn apply_block(existing: &str, begin: &str, end_mark: &str, content: Option<&str>) -> String {
-    // 기존 관리 영역을 뺀 사용자 내용
-    let outside = match (existing.find(begin), existing.find(end_mark)) {
-        (Some(start), Some(end)) if end > start => {
-            let before = existing[..start].trim_end();
-            let after = existing[end + end_mark.len()..].trim();
-            match (before.is_empty(), after.is_empty()) {
-                (_, true) => before.to_string(),
-                (true, false) => after.to_string(),
-                (false, false) => format!("{before}\n\n{after}"),
-            }
-        }
-        _ => existing.to_string(),
-    };
-    match content {
-        None => {
-            if outside.is_empty() { String::new() } else { format!("{}\n", outside.trim_end()) }
-        }
-        Some(body) => {
-            let block = format!("{begin}\n{}\n{end_mark}\n", body.trim());
-            if outside.trim().is_empty() { block } else { format!("{}\n\n{block}", outside.trim_end()) }
-        }
-    }
-}
-
-fn sync_global(path: Option<PathBuf>, content: Option<&str>) -> Result<Option<String>, String> {
-    let Some(path) = path else { return Ok(None) };
-    let existing = fs::read_to_string(&path).unwrap_or_default();
-    // 연동을 끈 상태이고 관리 영역도 없으면 파일을 건드리지 않는다
-    if content.is_none() && !existing.contains(BLOCK_BEGIN) {
-        return Ok(None);
-    }
-    let next = apply_managed_block(&existing, content);
-    if next != existing {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        fs::write(&path, next).map_err(|e| e.to_string())?;
-    }
-    Ok(content.map(|_| path.to_string_lossy().to_string()))
-}
-
-/// 에이전트가 참고할 메모리 파일을 쓴다.
-/// - 항상: 앱 데이터 폴더의 AIWORKSPACE_MEMORY.md (AIWorkspace에서 실행하는 Claude Code에 전달)
-/// - 선택: ~/.claude/CLAUDE.md 의 관리 영역 (AIWorkspace 밖에서 Claude Code를 써도 참고)
-/// - 정리: 이전 버전이 ~/.codex/AGENTS.md에 남긴 관리 영역이 있으면 지운다 (나머지 내용은 그대로)
-/// global_markdown: 전역 파일용 (AIWorkspace 밖에서는 학습 태그를 처리할 수 없으므로 학습 지시가 빠진 버전)
+/// 에이전트가 참고할 메모리 파일(앱 데이터 폴더의 AIWORKSPACE_MEMORY.md)을 쓴다.
 #[tauri::command]
-pub async fn memory_export(
-    app: AppHandle,
-    markdown: String,
-    global_markdown: String,
-    claude_global: bool,
-) -> Result<ExportResult, String> {
-    tauri::async_runtime::spawn_blocking(move || export_memory(app, markdown, global_markdown, claude_global))
+pub async fn memory_export(app: AppHandle, markdown: String) -> Result<ExportResult, String> {
+    tauri::async_runtime::spawn_blocking(move || export_memory(app, markdown))
         .await
         .map_err(|e| e.to_string())?
 }
 
-fn export_memory(app: AppHandle, markdown: String, global_markdown: String, claude_global: bool) -> Result<ExportResult, String> {
+fn export_memory(app: AppHandle, markdown: String) -> Result<ExportResult, String> {
     let path = export_path(&app)?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -397,13 +303,7 @@ fn export_memory(app: AppHandle, markdown: String, global_markdown: String, clau
     if fs::read_to_string(&path).map_or(true, |old| old != markdown) {
         fs::write(&path, &markdown).map_err(|e| e.to_string())?;
     }
-    let body = global_markdown.as_str();
-    // 실패해도 메모리 내보내기에는 영향 없음
-    let _ = sync_global(legacy_codex_global_file(), None);
-    Ok(ExportResult {
-        path: path.to_string_lossy().to_string(),
-        claude_global: sync_global(claude_global_file(), claude_global.then_some(body))?,
-    })
+    Ok(ExportResult { path: path.to_string_lossy().to_string() })
 }
 
 #[cfg(test)]

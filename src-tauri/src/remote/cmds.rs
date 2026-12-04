@@ -1,4 +1,4 @@
-//! 원격 접속 설정 화면과 원격 폴더 선택기가 쓰는 명령.
+//! 대시보드의 원격 접속과 원격 폴더 선택기가 쓰는 명령.
 //! 접속 정보 자체(목록)는 프런트엔드가 `ssh-hosts` 키에 저장하고, 여기서는 시험·지문 확인·폴더 목록만 다룬다.
 
 use super::{connect, drop_conn, get_conn, is_valid_host_id, ssh_command, HostDef};

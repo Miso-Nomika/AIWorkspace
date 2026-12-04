@@ -1,16 +1,10 @@
-// 작업 흐름 박스: 총괄의 실제 활동(조사·팀원 호출·직접 수정·정리)에서만 만든다. 계획 태그는 해석하지 않는다.
-// 모델이 아직 `<aiws-plan>`·`<aiws-step>` 글을 쓰더라도(옛 대화에도 남아 있다) 화면에서는 stripPlanTags로 숨긴다.
+// 작업 흐름 박스: 총괄의 실제 활동(조사·팀원 호출·직접 수정·정리)에서만 만든다.
 // (순수 함수, node로 직접 테스트 가능 — 상대 import는 확장자를 쓴다)
 
 import type { TeamMember } from "./team-status.ts";
 
 /** 작업 박스 상태 */
 export type BoxState = "pending" | "doing" | "done" | "unfinished" | "waiting" | "stopped";
-
-const PLAN_BLOCK = "<aiws-plan>([\\s\\S]*?)</aiws-plan>";
-const STEP_TAG = "<aiws-step\\b([^>]*?)\\s*/?>";
-// 스트리밍 중 닫히지 않은 태그: 열린 계획은 끝까지, 열린 단계 태그는 `>` 전까지, 글 끝에 걸린 태그 앞부분(`<aiws-p`, `<aiws-s` 등)
-const OPEN_TAIL_RE = /<aiws-plan>[\s\S]*$|<aiws-step\b[^>]*$|<(?:a(?:i(?:w(?:s(?:-(?:p(?:l(?:a(?:n)?)?)?|s(?:t(?:e(?:p)?)?)?)?)?)?)?)?)?$/;
 
 /** 작업 흐름의 작업 박스 한 칸 */
 export interface FlowTask {
@@ -193,12 +187,6 @@ export function taskStateOf(state: TeamMember["state"]): BoxState {
   if (state === "error") return "unfinished";
   if (state === "stopped") return "stopped";
   return "pending";
-}
-
-/** 표시용 본문에서 계획·단계 태그를 지운다. streaming이면 아직 닫히지 않은 태그도 숨긴다 */
-export function stripPlanTags(text: string, streaming = false): string {
-  const cleaned = text.replace(new RegExp(PLAN_BLOCK, "g"), "").replace(new RegExp(STEP_TAG, "g"), "");
-  return (streaming ? cleaned.replace(OPEN_TAIL_RE, "") : cleaned).replace(/\n{3,}/g, "\n\n").trim();
 }
 
 /** 걸린 시간 문구: 60초 미만은 초, 그 이상은 분(올림 없이 반올림, 최소 1분), 1시간 넘으면 시간·분 */

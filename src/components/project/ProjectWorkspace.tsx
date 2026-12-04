@@ -6,7 +6,7 @@ import { listen } from "@tauri-apps/api/event";
 import { ArrowLeft, ChevronDown, FileCode, FileText, FolderOpen, FolderPlus, Info, PanelLeftClose, PanelLeftOpen, PanelRightClose, RefreshCw, Shield, Search, ShieldCheck, SquareTerminal, X, Zap } from "lucide-react";
 import { ZoomControl } from "@/components/ZoomControl";
 import { useZoom } from "@/lib/use-zoom";
-import { PERMISSION_CHOICES, PERMISSION_HINTS, PERMISSION_LABELS } from "@/lib/backend";
+import { PERMISSION_HINTS, PERMISSION_LABELS } from "@/lib/backend";
 import type { PermissionMode, Project } from "@/lib/types";
 import { ChatPanel } from "@/components/chat/ChatPanel";
 import { FileTree } from "@/components/explorer/FileTree";
@@ -177,7 +177,7 @@ function ProjectWorkspaceBody({ id, active = true }: { id: string; active?: bool
   const changes = git.status === "success" && git.data.isRepo ? git.data.changes : [];
   const hasChange = !!selectedPath && changes.some((c) => c.path === selectedPath);
 
-  // 표준 문서(작업현황.md): 처음 열 때 없으면 만든다 (옛 TODO.md·기능명세서.md가 있으면 합쳐서 옮긴다)
+  // 표준 문서(작업현황.md): 처음 열 때 없으면 만든다
   useEffect(() => {
     if (!localRoot || docsChecked.has(localRoot)) return;
     docsChecked.add(localRoot);
@@ -682,7 +682,7 @@ function ChatZoomButton({ zoom, onChange }: { zoom: number; onChange: (zoom: num
 }
 
 /**
- * 머리줄 권한 버튼: 지금 모드를 보여 주고 누르면 다른 모드로 바꾼다(변경 전 확인 ↔ 자동 승인, 그 밖의 옛 모드는 변경 전 확인으로).
+ * 머리줄 권한 버튼: 지금 모드를 보여 주고 누르면 다른 모드로 바꾼다(변경 전 확인 ↔ 자동 승인).
  * 변경 전 확인일 때만 오른쪽 ▾로 "항상 허용" 규칙 목록을 연다. 규칙 해제는 실행 중에는 막는다.
  */
 function PermissionButton({
@@ -702,10 +702,9 @@ function PermissionButton({
   const busy = running ?? live.running;
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement | null>(null);
-  const legacy = !PERMISSION_CHOICES.includes(mode);
   const auto = mode === "auto";
   const showRules = mode === "default";
-  const next: PermissionMode = auto ? "default" : legacy ? "default" : "auto";
+  const next: PermissionMode = auto ? "default" : "auto";
   useEffect(() => {
     if (!open) return;
     const onDown = (e: MouseEvent) => {
@@ -736,7 +735,7 @@ function PermissionButton({
           data-mode={mode}
         >
           <Icon className="size-3.5" aria-hidden />
-          {auto ? "자동" : mode === "default" ? "확인" : "확인으로"}
+          {auto ? "자동" : "확인"}
         </button>
         {showRules && (
           <button

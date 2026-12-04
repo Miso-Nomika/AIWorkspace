@@ -33,8 +33,8 @@ struct AgentSpec {
 /// 다른 에이전트를 추가하려면 여기에 항목을 넣고 build_args에 실행 인자를, 프런트엔드 backend/local.ts PARSERS에 출력 해석기를 추가한다.
 const AGENTS: &[AgentSpec] = &[AgentSpec { id: "claude-code", executables: &["claude"] }];
 
-/// default = 터미널 기본(변경·명령 전 확인), acceptEdits = 파일 수정 자동 허용, plan = 읽기·계획만
-const PERMISSION_MODES: &[&str] = &["default", "acceptEdits", "plan"];
+/// default = 터미널 기본(변경·명령 전 확인), acceptEdits = 파일 수정 자동 허용
+const PERMISSION_MODES: &[&str] = &["default", "acceptEdits"];
 const MAX_ALLOWED_RULES: usize = 100;
 
 type SharedStdin = Arc<Mutex<Option<ChildStdin>>>;
@@ -81,9 +81,15 @@ pub struct AgentRunRequest {
     /// 이 프로젝트에서 켠 보관함 스킬 이름 (실행 때 `--plugin-dir`로 불러온다)
     #[serde(default)]
     enabled_skills: Vec<String>,
+    /// 이 프로젝트에서 켠 보관함 MCP 서버 이름 (실행 때 `--strict-mcp-config`와 `--mcp-config`로 이 서버만 넘긴다)
+    #[serde(default)]
+    enabled_mcp: Vec<String>,
     /// 프로젝트 ID — 로컬 실행에서 이 프로젝트의 개인 메모 폴더를 AI에게 열어 주는 데 쓴다 (원격 실행에서는 쓰지 않는다)
     #[serde(default)]
     project_id: Option<String>,
+    /// 이 프로젝트에서 이미지 생성(Codex) 도구를 켰는지 — 켜면 실행에 내장 스킬 `image-gen`이 들어간다
+    #[serde(default)]
+    image_gen: bool,
 }
 
 #[derive(Deserialize)]
@@ -253,7 +259,7 @@ fn is_safe_rule(rule: &str) -> bool {
 
 // ── 역할 분담: 총괄(메인 모델, 기본 Opus) + 팀원 1종(member, Sonnet) ──
 // 총괄이 요청 크기를 보고 직접 처리하거나 팀을 짠다. 총괄이 호출 프롬프트에 팀원의 역할·할 일을 쓰고 description에 `역할 이름: 할 일`을 적는다.
-// 앱이 정의하는 팀원 타입은 member(수정 가능) 하나뿐이다. `Agent` 도구가 없어 팀원이 또 팀원을 부를 수 없다.
+// 앱이 정의하는 팀원 타입은 member(수정 가능) 하나뿐이다. `Agent` 도구를 막아 팀원이 또 팀원을 부를 수 없다.
 // (역할 만드는 방식·팀 구성 기준은 src/lib/memory-prompt.ts의 AGENT_ROLES_RULES)
 
 /// 총괄 모델 선택지 (Claude Code 별칭). haiku는 화면에서 고르지 않고 팀원에게 말을 전달하는 턴에만 쓴다
@@ -269,11 +275,12 @@ fn pick_model<'a>(choice: &'a Option<String>, allowed: &[&str], default: &'a str
 }
 
 /// 팀원 정의 (Claude Code --agents 형식). description은 총괄이 부를 때의 기준이다.
+/// `tools`를 비워 총괄의 도구(웹·스킬·MCP 포함)를 그대로 물려받고, 팀원 호출(Agent·Workflow)만 뺀다.
 const AGENTS_JSON: &str = r#"{
   "member": {
     "description": "총괄이 일 하나를 맡기려고 만드는 팀원입니다. 호출 프롬프트에 적힌 파일을 읽고 고치며 명령과 테스트를 실행합니다. 분야별로 나눈 일(개발·디자인·사운드·문서 등)에 씁니다.",
-    "prompt": "당신은 총괄이 만든 팀원입니다. 역할과 할 일은 호출 프롬프트에 있습니다. 그 일만 아래 규칙에 따라 합니다.\n- 받은 파일만 고칩니다. 작업현황.md와 git(커밋·푸시)은 건드리지 않습니다.\n- 할 일과 상관없는 탐색·전체 검사·빌드는 하지 않고, 바꾼 것만 확인합니다.\n- 사용자에게 직접 묻지 않습니다. 결정이 필요한 것은 보고에 적습니다.\n- 끝나면 총괄에게 필요한 것만 짧게 보고합니다: 바꾼 파일, 돌린 검사와 결과, 남은 문제, 작업현황.md에 넣을 내용. 과정은 늘어놓지 않습니다.",
-    "tools": ["Read", "Glob", "Grep", "Edit", "MultiEdit", "Write", "Bash", "PowerShell"],
+    "prompt": "당신은 총괄이 만든 팀원입니다. 역할과 할 일은 호출 프롬프트에 있습니다. 그 일만 아래 규칙에 따라 합니다.\n- 받은 파일만 고칩니다. 작업현황.md와 git(커밋·푸시)은 건드리지 않습니다.\n- 할 일과 상관없는 탐색·전체 검사·빌드는 하지 않고, 바꾼 것만 확인합니다.\n- 결정이 필요한 것은 보고에 적습니다.\n- 끝나면 총괄에게 필요한 것만 짧게 보고합니다: 바꾼 파일, 돌린 검사와 결과, 남은 문제, 작업현황.md에 넣을 내용. 과정은 늘어놓지 않습니다.",
+    "disallowedTools": ["Agent", "Workflow", "AskUserQuestion"],
     "model": "sonnet"
   }
 }"#;
@@ -283,6 +290,14 @@ const AGENTS_JSON: &str = r#"{
 /// 긴 대화가 컨텍스트 창의 이 비율(%)에서 자동 요약되게 하는 `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` 값 (프로젝트 작업 에이전트 전용)
 pub(crate) const AUTOCOMPACT_PCT: &str = "50";
 const DISALLOWED_AGENTS: &str = "Agent(general-purpose),Agent(claude)";
+
+/// 실행에 넣는 앱 내장 스킬: 이미지 생성이 켜졌고 명령(앞부분)을 알면 `image-gen`
+fn image_gen_builtin(on: bool, command: Option<String>) -> Vec<(&'static str, String)> {
+    match (on, command) {
+        (true, Some(command)) => vec![("image-gen", crate::image_gen::skill_md(&command))],
+        _ => Vec::new(),
+    }
+}
 
 /// 설치된 Claude Code 실행 파일 (팀원 작업 확인 훅이 새 Haiku 세션을 띄울 때 쓴다)
 pub(crate) fn claude_executable() -> Option<PathBuf> {
@@ -303,7 +318,7 @@ fn agents_json() -> &'static str {
     AGENTS_JSON
 }
 
-/// 팀원 정의 파일 경로 (앱 데이터 폴더). 내용이 바뀔 때만 다시 쓰고, 옛 모델별 파일(aiworkspace-agents-*.json)은 지운다.
+/// 팀원 정의 파일 경로 (앱 데이터 폴더). 내용이 바뀔 때만 다시 쓴다.
 fn agents_file(app: &AppHandle) -> Option<PathBuf> {
     let dir = crate::memory::export_path(app).ok()?.parent()?.parent()?.join("agents");
     let path = dir.join(AGENTS_FILE_NAME);
@@ -311,14 +326,6 @@ fn agents_file(app: &AppHandle) -> Option<PathBuf> {
     if std::fs::read_to_string(&path).map_or(true, |old| old != json) {
         std::fs::create_dir_all(&dir).ok()?;
         std::fs::write(&path, json).ok()?;
-    }
-    if let Ok(entries) = std::fs::read_dir(&dir) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with("aiworkspace-agents-") && name.ends_with(".json") {
-                let _ = std::fs::remove_file(entry.path());
-            }
-        }
     }
     Some(path)
 }
@@ -330,6 +337,35 @@ const AGENTS_FILE_NAME: &str = "aiworkspace-agents.json";
 /// 사용자 개인 메모 파일 위치를 알리는 한 줄 (메모 폴더 경로 → 메모 파일 경로)
 fn memo_prompt_line(dir: &Path) -> String {
     format!("사용자 메모 파일: {} — 사용자가 메모를 언급하면 이 파일을 읽고 고칩니다.", dir.join(crate::memo::MEMO_FILE).to_string_lossy())
+}
+
+/// 시스템 지침 파일 내용: 공통 메모리 뒤에 메모 안내 한 줄
+fn instructions_text(memory: Option<&str>, memo_line: Option<&str>) -> String {
+    let mut text = memory.unwrap_or_default().trim_end().to_string();
+    if let Some(line) = memo_line {
+        if !text.is_empty() {
+            text.push_str("\n\n");
+        }
+        text.push_str(line);
+    }
+    if !text.is_empty() {
+        text.push('\n');
+    }
+    text
+}
+
+/// 지침 파일을 앱 데이터에 쓴다(프로젝트마다 하나, 내용이 같으면 다시 쓰지 않는다). 실패하면 None
+fn write_instructions_file(app: &AppHandle, project_id: Option<&str>, body: &str) -> Option<PathBuf> {
+    let base = crate::data::base_dir(app).ok()?;
+    let path = match project_id {
+        Some(id) => crate::memo::instructions_file_in(&base, id).ok()?,
+        None => base.join("memory").join("instructions").join("default.md"),
+    };
+    fs::create_dir_all(path.parent()?).ok()?;
+    if fs::read_to_string(&path).map_or(true, |old| old != body) {
+        fs::write(&path, body).ok()?;
+    }
+    Some(path)
 }
 
 fn build_args(agent: &str, req: &AgentRunRequest, memory_file: Option<&Path>, agents_file: Option<&Path>) -> Result<Vec<String>, String> {
@@ -364,11 +400,13 @@ fn build_args(agent: &str, req: &AgentRunRequest, memory_file: Option<&Path>, ag
                 args.push("--agents".into());
                 args.push(file.to_string_lossy().to_string());
             }
-            if let Some(file) = memory_file {
+            let resume = req.session_id.as_deref().filter(|s| is_safe_session_id(s));
+            // 이어 가는 세션은 처음 받은 시스템 지침을 그대로 쓰고 새 파일 내용을 다시 읽지 않는다(실제 확인) — 첫 턴에만 넘긴다
+            if let (Some(file), None) = (memory_file, resume) {
                 args.push("--append-system-prompt-file".into());
                 args.push(file.to_string_lossy().to_string());
             }
-            if let Some(sid) = req.session_id.as_deref().filter(|s| is_safe_session_id(s)) {
+            if let Some(sid) = resume {
                 args.push("--resume".into());
                 args.push(sid.into());
             }
@@ -652,6 +690,8 @@ pub async fn agent_run(
     let mut temp_skills: Option<PathBuf> = None;
     let mut memo_line: Option<String> = None;
     let mut remote_skills: Option<String> = None;
+    let mut remote_mcp: Option<String> = None;
+    let mut temp_mcp: Option<PathBuf> = None;
     // 원격 팀원 작업 검사 중계 (실행이 끝나 이 함수가 반환되면 버려져 멈춘다)
     let mut check_guard: Option<crate::remote::check::RemoteCheckGuard> = None;
     // 이 실행에서 Claude에게 넘기는 지침 본문 (--resume은 처음 지침만 쓰므로 바뀐 줄을 사용자 메시지에 붙이는 데 쓴다)
@@ -667,8 +707,13 @@ pub async fn agent_run(
         let mut args = build_args(spec.id, &request, memory_path.as_deref().map(Path::new), agents_path.as_deref().map(Path::new))?;
         // 원격 PC 사용자의 전역 지침(~/.claude/CLAUDE.md)은 읽지 않는다 — 공통 메모리는 항상 이 PC의 것만 쓴다.
         // (--setting-sources만으로는 전역 CLAUDE.md가 막히지 않아 claudeMdExcludes를 함께 쓴다. 프로젝트 폴더의 CLAUDE.md는 그대로 읽힌다)
-        if !request.enabled_skills.is_empty() {
-            let run_plugin = crate::skills::make_run_plugin(&app, &request.run_id, &request.enabled_skills)?;
+        // 팀원(member) 작업 검사·이미지 생성: 요청 중계를 시작하고 그때만 훅·이미지 스킬을 넣는다 (중계가 없으면 기다리기만 하므로)
+        let support_dir = crate::remote::agent::support_dir(&app, &remote_home);
+        let hook_script = format!("{support_dir}/{}", crate::remote::check::HOOK_FILE);
+        check_guard = crate::remote::check::start(remote.conn.clone(), format!("{support_dir}/subagent-check"), remote_home.clone(), remote.path.clone()).await.ok();
+        let builtin = image_gen_builtin(request.image_gen && check_guard.is_some(), Some(format!("sh {}", crate::remote::sh_quote(&format!("{support_dir}/{}", crate::remote::check::IMAGE_FILE))?)));
+        if !request.enabled_skills.is_empty() || !builtin.is_empty() {
+            let run_plugin = crate::skills::make_run_plugin(&app, &request.run_id, &request.enabled_skills, &builtin)?;
             let files = crate::skills::read_tree(&run_plugin);
             let _ = fs::remove_dir_all(&run_plugin);
             let dir = crate::remote::agent::upload_skills_dir(&app, remote, &request.run_id, &files?).await?;
@@ -676,10 +721,12 @@ pub async fn agent_run(
             let at = args.iter().position(|a| a == "--allowedTools").unwrap_or(args.len());
             args.splice(at..at, ["--plugin-dir".to_string(), dir]);
         }
-        // 팀원(member) 작업 검사: 요청 중계를 시작하고 그때만 훅을 등록한다 (중계가 없으면 훅이 결과를 기다리며 팀원이 늦어지므로)
-        let support_dir = crate::remote::agent::support_dir(&app, &remote_home);
-        let hook_script = format!("{support_dir}/{}", crate::remote::check::HOOK_FILE);
-        check_guard = crate::remote::check::start(remote.conn.clone(), format!("{support_dir}/subagent-check"), remote_home.clone(), remote.path.clone()).await.ok();
+        // MCP: 항상 strict. 켠 서버만 담은 설정 파일을 원격에 올려 그 경로를 넘긴다 (실행이 끝나면 지운다)
+        let mcp_text = crate::mcp::run_config_for_remote(&app, &request.enabled_mcp)?;
+        let mcp_path = crate::remote::agent::upload_mcp_config(remote, &support_dir, &request.run_id, &mcp_text).await?;
+        remote_mcp = Some(mcp_path.clone());
+        let at = args.iter().position(|a| a == "--allowedTools").unwrap_or(args.len());
+        args.splice(at..at, crate::mcp::run_args(&mcp_path));
         let settings = crate::remote::agent::remote_run_settings(&remote_home, check_guard.as_ref().map(|_| hook_script.as_str()))?;
         let at = args.iter().position(|a| a == "--allowedTools").unwrap_or(args.len());
         args.splice(at..at, ["--setting-sources".to_string(), "project,local".to_string(), "--settings".to_string(), settings]);
@@ -697,19 +744,35 @@ pub async fn agent_run(
     } else {
         let root = registered_root(&app, &request.root)?;
         let exe = find_executable(spec.executables).ok_or("AGENT_NOT_INSTALLED")?;
-        let memory_file = crate::memory::export_path(&app).ok().filter(|p| p.is_file());
-        instructions_body = memory_file.as_ref().and_then(|p| fs::read_to_string(p).ok()).unwrap_or_default();
-        let mut args = build_args(spec.id, &request, memory_file.as_deref(), agents_file(&app).as_deref())?;
         let mut extra: Vec<String> = Vec::new();
         // 개인 메모 폴더를 AI가 읽고 고칠 수 있게 연다 (팀원에게도 적용된다). 폴더를 만들지 못하면 메모 없이 실행한다
         if let Some(dir) = request.project_id.as_deref().and_then(|id| crate::memo::ensure_memo_dir(&app, id).ok()) {
             memo_line = Some(memo_prompt_line(&dir));
             extra.extend(["--add-dir".to_string(), dir.to_string_lossy().to_string()]);
         }
-        if !request.enabled_skills.is_empty() {
-            let dir = crate::skills::make_run_plugin(&app, &request.run_id, &request.enabled_skills)?;
+        // 시스템 지침 파일 = 공통 메모리 + (있으면) 메모 파일 안내 한 줄. 프로젝트마다 내용이 고정이라 매 턴 같다
+        let memory_text = crate::memory::export_path(&app).ok().and_then(|p| fs::read_to_string(p).ok());
+        instructions_body = instructions_text(memory_text.as_deref(), memo_line.as_deref());
+        let memory_file = if instructions_body.is_empty() { None } else { write_instructions_file(&app, request.project_id.as_deref(), &instructions_body) };
+        let mut args = build_args(spec.id, &request, memory_file.as_deref(), agents_file(&app).as_deref())?;
+        let builtin = image_gen_builtin(request.image_gen, std::env::current_exe().ok().map(|exe| crate::image_gen::local_command(&exe)));
+        if !request.enabled_skills.is_empty() || !builtin.is_empty() {
+            let dir = crate::skills::make_run_plugin(&app, &request.run_id, &request.enabled_skills, &builtin)?;
             extra.extend(["--plugin-dir".to_string(), dir.to_string_lossy().to_string()]);
             temp_skills = Some(dir);
+        }
+        // MCP: 항상 strict, 켠 서버만 실행별 임시 설정 파일로 넘긴다
+        match crate::mcp::make_run_config(&app, &request.run_id, &request.enabled_mcp) {
+            Ok(file) => {
+                extra.extend(crate::mcp::run_args(&file.to_string_lossy()));
+                temp_mcp = Some(file);
+            }
+            Err(e) => {
+                if let Some(p) = &temp_skills {
+                    let _ = fs::remove_dir_all(p);
+                }
+                return Err(e);
+            }
         }
         if !extra.is_empty() {
             let at = args.iter().position(|a| a == "--allowedTools").unwrap_or(args.len());
@@ -735,6 +798,9 @@ pub async fn agent_run(
                 if let Some(p) = &temp_skills {
                     let _ = fs::remove_dir_all(p);
                 }
+                if let Some(p) = &temp_mcp {
+                    crate::mcp::remove_run_files(p);
+                }
                 format!("SPAWN_FAILED: {e}")
             })?
     };
@@ -754,8 +820,6 @@ pub async fn agent_run(
     // 이어서 하는 대화면 처음 받은 지침과 달라진 줄을 이번 메시지 맨 앞에 붙인다 (저장 메시지·말풍선에는 남지 않는다)
     let resume_sid = request.session_id.as_deref().filter(|s| is_safe_session_id(s)).map(str::to_string);
     let mut prompt = request.prompt.clone();
-    // 개인 메모 위치는 실행마다 사용자 메시지 맨 앞에 한 줄로 붙인다 (임시 파일·시스템 프롬프트 옵션 조합에 기대지 않는다. 저장 메시지에는 남지 않는다)
-    let memo_prefix = memo_line.map(|l| format!("{l}\n\n")).unwrap_or_default();
     if let Some(sid) = &resume_sid {
         if let Some(old) = baseline_get(&app, sid) {
             if let Some(block) = instructions_update_block(&old, &instructions_body) {
@@ -764,7 +828,6 @@ pub async fn agent_run(
         }
         baseline_save(&app, &[sid.as_str()], &instructions_body);
     }
-    prompt = format!("{memo_prefix}{prompt}");
     let sid_sink: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     if let Err(e) = write_line(&stdin, &user_message(&prompt, &request.images)) {
         kill_tree(pid);
@@ -790,8 +853,14 @@ pub async fn agent_run(
     if let Some(p) = &temp_skills {
         let _ = fs::remove_dir_all(p);
     }
+    if let Some(p) = &temp_mcp {
+        crate::mcp::remove_run_files(p);
+    }
     if let (Some(remote), Some(dir)) = (&remote, &remote_skills) {
         crate::remote::agent::remove_skills_dir(remote, dir).await;
+    }
+    if let (Some(remote), Some(path)) = (&remote, &remote_mcp) {
+        crate::remote::agent::remove_skills_dir(remote, path).await;
     }
     // 새 세션(또는 세션 id가 바뀐 이어가기)은 결과에 나온 session_id의 기준을 이번 지침 본문으로 기록한다
     let observed = sid_sink.lock().unwrap().clone();
@@ -983,7 +1052,7 @@ pub async fn claude_usage_probe(app: AppHandle) -> Option<String> {
 
 // ── 턴마다 공통 메모리 학습 (Haiku) ──
 
-const ANALYZE_SYSTEM_PROMPT: &str = "You read one user message to an AI assistant and decide whether it contains feedback to save in the user's common memory. Output only the lines in the exact format requested. Do not use tools. Do not add explanations.";
+const ANALYZE_SYSTEM_PROMPT: &str = "사용자 메시지에서 공통 메모리에 저장할 피드백을 골라 요청한 형식으로만 답합니다.";
 const ANALYZE_TIMEOUT: Duration = Duration::from_secs(240);
 const MAX_ANALYZE_PROMPT: usize = 80_000;
 
@@ -1055,7 +1124,7 @@ fn run_analyze(exe: &Path, cwd: &Path, prompt: &str, model: &str) -> Result<Stri
     Ok(stdout)
 }
 
-/// 턴마다 학습·압축용 분석 (Claude Code, 도구 없음). 결과 텍스트의 학습 태그 해석은 프런트엔드(memory-turn.ts)가 맡는다.
+/// 턴마다 학습용 분석 (Claude Code, 도구 없음). 결과 텍스트의 학습 태그 해석은 프런트엔드(memory-turn.ts)가 맡는다.
 #[tauri::command]
 pub async fn memory_analyze(app: AppHandle, prompt: String, model: Option<String>) -> Result<String, String> {
     if prompt.trim().is_empty() || prompt.len() > MAX_ANALYZE_PROMPT {

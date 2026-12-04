@@ -2,11 +2,14 @@ mod agent;
 mod chat;
 mod claude_records;
 mod cleanup;
+mod codex;
 mod data;
 mod home;
 mod home_fetch;
+mod image_gen;
 mod instructions;
 mod memo;
+mod mcp;
 mod memory;
 mod music;
 mod options;
@@ -66,6 +69,16 @@ pub fn run_subagent_check() {
   subagent_check::run_hook();
 }
 
+/// 이미지 생성 도구로 불렸는지 (`aiworkspace --image-gen --out <경로> <설명>`). 창을 띄우지 않고 결과 한 줄만 출력하고 끝난다
+pub fn image_gen_requested() -> bool {
+  image_gen::requested()
+}
+
+/// 이미지 생성을 실행하고 종료 코드(성공 0·실패 1)를 돌려준다
+pub fn run_image_gen() -> i32 {
+  image_gen::run()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
   // 리눅스(WebKitGTK): DMA-BUF 렌더러는 NVIDIA 드라이버 등에서 창이 통째로 멈춘 채 풀리지 않는 문제가 있어 끈다.
@@ -110,6 +123,7 @@ pub fn run() {
     .invoke_handler(tauri::generate_handler![
       install_kind,
       set_autostart,
+      codex::codex_status,
       data::is_test_run_cmd,
       data::data_load_all,
       data::data_save,
@@ -146,6 +160,12 @@ pub fn run() {
       skills::skills_read,
       skills::skills_sync,
       skills::skills_install_url,
+      mcp::mcp_list,
+      mcp::mcp_parse,
+      mcp::mcp_fetch_url,
+      mcp::mcp_save,
+      mcp::mcp_sync,
+      mcp::mcp_test,
       sheet::read_project_sheet,
       home::home_fetch_cpi,
       home::home_fetch_effr,

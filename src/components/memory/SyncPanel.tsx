@@ -112,23 +112,6 @@ export function SyncPanel() {
             <span className="font-mono">gdrive:.AIWorkspace</span> 폴더만 연결하세요.)
           </p>
         </div>
-
-        <div className="flex flex-col gap-1.5 border-t border-border pt-3">
-          <span className="text-xs text-muted">AI 에이전트 연동</span>
-          <p className="text-xs">AIWorkspace에서 실행하는 Claude Code는 항상 공통 메모리를 참고합니다.</p>
-          <label className="flex items-center gap-2 text-xs">
-            <input
-              type="checkbox"
-              checked={settings.claudeGlobal}
-              onChange={(e) => update({ claudeGlobal: e.target.checked })}
-              aria-label="Claude Code 전역 메모리에 반영"
-            />
-            Claude Code 전역 메모리(<span className="font-mono">~/.claude/CLAUDE.md</span>)에도 반영 — 터미널에서 직접 쓸 때도 참고
-          </label>
-          <p className="text-xs text-muted">
-            전역 파일에는 AIWorkspace 관리 영역만 추가·갱신하며 기존 내용은 그대로 둡니다. 체크를 해제하면 관리 영역을 지웁니다.
-          </p>
-        </div>
       </div>
     </section>
   );

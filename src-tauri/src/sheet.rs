@@ -27,6 +27,8 @@ pub struct SheetData {
     pub rows: Vec<Vec<String>>,
     /// [시작 행, 시작 열, 끝 행, 끝 열] (0부터, 보이는 범위 안으로 잘라 둠)
     pub merges: Vec<[u32; 4]>,
+    /// 수식이 있는 칸: (행, 열, `=`로 시작하는 수식). 계산하지 않은 저장된 글자 그대로
+    pub formulas: Vec<(u32, u32, String)>,
     /// 행·열·전체 셀 상한 때문에 일부만 담았다
     pub truncated: bool,
     /// 전체 셀 상한에 이미 닿아 이 시트는 읽지 않았다
@@ -150,6 +152,44 @@ pub fn read_sheets(path: &Path) -> Result<SheetBook, String> {
                 }
                 row[c] = text;
                 width = width.max(c + 1);
+            }
+        }
+        // 수식: 같은 상한 안에서 따로 한 번 더 읽는다 (계산은 하지 않고 적힌 수식 글자만 담는다)
+        {
+            let mut reader = book.worksheet_cells_reader(&name).map_err(|_| "INVALID_SHEET".to_string())?;
+            while let Some(cell) = reader.next_formula().map_err(|_| "INVALID_SHEET".to_string())? {
+                let (r, c) = cell.get_position();
+                if r >= MAX_ROWS {
+                    sheet.truncated = true;
+                    break;
+                }
+                if c >= MAX_COLS {
+                    sheet.truncated = true;
+                    continue;
+                }
+                let raw = cell.get_value().trim();
+                if raw.is_empty() {
+                    continue;
+                }
+                let (ru, cu) = (r as usize, c as usize);
+                let has_value = rows.get(ru).and_then(|row| row.get(cu)).is_some_and(|v| !v.is_empty());
+                if !has_value {
+                    // 결과값이 없는 수식 칸도 표 크기에 넣는다
+                    if budget == 0 {
+                        sheet.truncated = true;
+                        break;
+                    }
+                    budget -= 1;
+                    if rows.len() <= ru {
+                        rows.resize_with(ru + 1, Vec::new);
+                    }
+                    if rows[ru].len() <= cu {
+                        rows[ru].resize(cu + 1, String::new());
+                    }
+                    width = width.max(cu + 1);
+                }
+                let text = if raw.starts_with('=') { raw.to_string() } else { format!("={raw}") };
+                sheet.formulas.push((r, c, text));
             }
         }
         for row in rows.iter_mut() {

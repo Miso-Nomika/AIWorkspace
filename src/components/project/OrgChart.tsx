@@ -185,7 +185,8 @@ export function OrgCompact({ project }: { project: Project }) {
   const { data: chat } = useTeamChat(project.id);
   const { roster } = useTeamRoster(project.id);
   const teammates = uniqueTeammates(live.members); // 다시 부른 호출은 한 팀원으로
-  const used = new Set(live.members.map((m) => m.role));
+  // 이미 칩으로 보이는 팀원: 번호 붙은 이름("역할 2")까지 넣어야 명단의 같은 이름이 쉬는 칩으로 한 번 더 나오지 않는다
+  const used = new Set([...live.members.map((m) => m.role), ...teammates.map((t) => t.name)]);
   const entries: { name: string | null; label: string; state: TeamState; unread: number }[] = [
     { name: null, label: "총괄", state: live.leadWaiting ? "waiting" : live.running ? "working" : "idle", unread: leadUnread },
     ...teammates.map(({ member: m, name }) => ({ name, label: name, state: m.state, unread: unreadCount(chat.threads[name]) })),
@@ -221,7 +222,7 @@ export function OrgCompact({ project }: { project: Project }) {
  * 작업 흐름 우측 상단의 총괄 한 줄: 이름 = 총괄과 대화(현재 상대면 강조), ▾ = 총괄 모델 선택, 상태 글자.
  * leadStatus: 대기/계획 세우는 중/작업 중/확인 대기/완료
  */
-export function LeadRow({ project, leadStatus, onModelChange }: { project: Project; leadStatus: string; onModelChange?: (model: Pick<Project, "leadModel" | "memberModels">) => void }) {
+export function LeadRow({ project, leadStatus, onModelChange }: { project: Project; leadStatus: string; onModelChange?: (model: Pick<Project, "leadModel">) => void }) {
   const { live, target, setTarget, leadUnread } = useTeam();
   const seen = useModelSeen();
   const leadAlias = pickLeadModel(project.leadModel);
@@ -269,7 +270,8 @@ export function OrgColumn({ project, onModelChange }: { project: Project; onMode
   const seen = useModelSeen();
 
   const teammates = uniqueTeammates(live.members); // 다시 부른 호출은 한 팀원으로
-  const used = new Set(live.members.map((m) => m.role));
+  // 이미 칩으로 보이는 팀원: 번호 붙은 이름("역할 2")까지 넣어야 명단의 같은 이름이 쉬는 칩으로 한 번 더 나오지 않는다
+  const used = new Set([...live.members.map((m) => m.role), ...teammates.map((t) => t.name)]);
   const idleRoles = roster.filter((r) => !used.has(r.name));
   /** 팀 명단에 있는 역할(번호 "역할 2"는 "역할"로 본다) */
   const rosterRole = (role: string) => roster.find((r) => r.name === role || r.name === role.replace(/ \d+$/, ""));

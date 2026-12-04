@@ -18,7 +18,7 @@ export type {
   PermissionRequest,
   ProjectBackend,
 } from "./types";
-export { PERMISSION_CHOICES, PERMISSION_HINTS, PERMISSION_LABELS, needsUserAnswer } from "./local";
+export { PERMISSION_HINTS, PERMISSION_LABELS, needsUserAnswer } from "./local";
 
 export interface BackendResolution {
   backend: ProjectBackend;
@@ -46,9 +46,9 @@ function unavailable(message: string): ProjectBackend {
 export function resolveBackend(project: Project, platform: Platform): BackendResolution {
   const location = project.location;
 
-  // 폴더가 연결되지 않은 프로젝트 (이전 버전의 시연용 프로젝트 등)
+  // 폴더가 연결되지 않은 프로젝트
   if (!location) {
-    const message = "프로젝트 폴더가 연결되어 있지 않습니다. 이 프로젝트를 삭제하고 폴더를 선택해 다시 만들어 주세요.";
+    const message = "프로젝트 폴더가 연결되어 있지 않습니다.";
     return { backend: unavailable(message), notice: message };
   }
 

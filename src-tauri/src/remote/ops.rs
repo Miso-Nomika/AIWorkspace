@@ -2,7 +2,7 @@
 //! 같은 오류 코드를 쓰고, 파일은 sftp로 명령은 원격 셸로 처리한다.
 
 use super::{get_conn, map_sftp_error, parse_root, sh_quote, Conn, ExecOut};
-use crate::workspace::{binary_limit, is_ignored_dir, is_safe_relative, is_valid_folder_name, join_rel, normalize_rel, FileListing, FileNode, page_entries, MAX_DEPTH, MAX_FILE_BYTES, MAX_LIST_LIMIT, MAX_SCAN_PER_DIR, merge_status_doc, OLD_SPEC_DOC, OLD_TODO_DOC, PROJECT_DOCS, STATUS_DOC};
+use crate::workspace::{binary_limit, is_ignored_dir, is_safe_relative, is_valid_folder_name, join_rel, normalize_rel, FileListing, FileNode, page_entries, MAX_DEPTH, MAX_FILE_BYTES, MAX_LIST_LIMIT, MAX_SCAN_PER_DIR, PROJECT_DOCS, STATUS_DOC};
 use russh_sftp::protocol::OpenFlags;
 use std::collections::HashSet;
 use std::future::Future;
@@ -427,25 +427,7 @@ pub async fn ensure_docs(root: &RemoteRoot) -> Result<Vec<String>, String> {
     if find(STATUS_DOC).is_some() {
         return Ok(Vec::new());
     }
-    let old_todo = find(OLD_TODO_DOC);
-    let old_spec = find(OLD_SPEC_DOC);
-    // 옛 문서가 있으면 합쳐서 만든다. 읽기에 실패하면 아무것도 쓰거나 지우지 않는다
-    let content = if old_todo.is_some() || old_spec.is_some() {
-        let read = |n: &Option<String>| {
-            let n = n.clone();
-            async move {
-                match n {
-                    Some(n) => read_optional(root, &n).await,
-                    None => Ok(None),
-                }
-            }
-        };
-        let todo = read(&old_todo).await?;
-        let spec = read(&old_spec).await?;
-        merge_status_doc(todo.as_deref(), spec.as_deref())
-    } else {
-        PROJECT_DOCS[0].1.to_string()
-    };
+    let content = PROJECT_DOCS[0].1.to_string();
     let path = format!("{}/{STATUS_DOC}", root.path);
     // EXCLUDE: 동시에 다른 곳에서 만들었더라도 덮어쓰지 않는다
     let Ok(mut file) = root.conn.sftp.open_with_flags(path.clone(), OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE).await else { return Ok(Vec::new()) };
@@ -457,9 +439,6 @@ pub async fn ensure_docs(root: &RemoteRoot) -> Result<Vec<String>, String> {
     if let Err(e) = written {
         let _ = root.conn.sftp.remove_file(path).await;
         return Err(e);
-    }
-    for old in [old_todo, old_spec].into_iter().flatten() {
-        let _ = root.conn.sftp.remove_file(format!("{}/{old}", root.path)).await;
     }
     Ok(vec![STATUS_DOC.to_string()])
 }

@@ -40,6 +40,10 @@ interface TeamCtlValue {
   /** 다른 대화를 보는 동안 총괄 스레드에 온 새 답변 수 */
   leadUnread: number;
   bumpLeadUnread: () => void;
+  /** 다른 화면(지침 칸 등)이 프로젝트 채팅에 사용자 메시지를 대신 보내 달라고 맡긴 글 (ChatPanel이 가져가서 비운다) */
+  chatRequest: string | null;
+  sendToChat: (text: string) => void;
+  clearChatRequest: () => void;
 }
 
 // live(스트림마다 바뀜)와 나머지(대화 상대 등)를 두 컨텍스트로 나눠, 대화 상대만 보는 곳이 live 갱신에 다시 그려지지 않게 한다
@@ -52,6 +56,9 @@ const Ctx = createContext<TeamCtlValue>({
   openThread: () => {},
   leadUnread: 0,
   bumpLeadUnread: () => {},
+  chatRequest: null,
+  sendToChat: () => {},
+  clearChatRequest: () => {},
 });
 
 export function TeamProvider({ children }: { children: ReactNode }) {
@@ -70,9 +77,12 @@ export function TeamProvider({ children }: { children: ReactNode }) {
     setFocusMessage(messageId ?? null);
   }, []);
   const bumpLeadUnread = useCallback(() => setLeadUnread((n) => n + 1), []);
+  const [chatRequest, setChatRequest] = useState<string | null>(null);
+  const sendToChat = useCallback((text: string) => setChatRequest(text), []);
+  const clearChatRequest = useCallback(() => setChatRequest(null), []);
   const value = useMemo(
-    () => ({ publish, target, setTarget, focusMessage, openThread, leadUnread, bumpLeadUnread }),
-    [publish, target, setTarget, focusMessage, openThread, leadUnread, bumpLeadUnread],
+    () => ({ publish, target, setTarget, focusMessage, openThread, leadUnread, bumpLeadUnread, chatRequest, sendToChat, clearChatRequest }),
+    [publish, target, setTarget, focusMessage, openThread, leadUnread, bumpLeadUnread, chatRequest, sendToChat, clearChatRequest],
   );
   return (
     <Ctx.Provider value={value}>

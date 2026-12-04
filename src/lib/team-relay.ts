@@ -7,7 +7,7 @@ export interface RelayInput {
   agentId?: string;
   /** 팀 명단의 역할 지침 */
   guide?: string;
-  /** 스레드 최근 대화 (새로 부를 때 넘긴다) */
+  /** 스레드 최근 대화 (새로 부를 때만 넘긴다. 깨울 때(agentId 있음)는 비워 둔다 — 팀원이 이미 기억한다) */
   context: string;
   message: string;
 }
@@ -17,7 +17,7 @@ const attr = (text: string) => text.replace(/"/g, "'");
 /** 전달 턴 지시문. 사용자 말(<msg>)은 원문 그대로 둔다 */
 export function buildRelayPrompt(input: RelayInput): string {
   const { role, agentId, guide, context, message } = input;
-  const respawn = `Agent(subagent_type="member", description="${attr(role)}: 사용자 요청 이어받기")로 새로 부릅니다(description은 그대로 둡니다). 프롬프트는 "당신은 ${attr(role)} 팀원입니다.${guide ? ` 마지막 작업: ${guide}.` : ""}" + <context> + 사용자 말(<msg>)이고, 끝에 "사용자가 당신에게 직접 말하고 있습니다."를 붙입니다`;
+  const respawn = `Agent(subagent_type="member", description="${attr(role)}: 사용자 요청 이어받기")로 새로 부릅니다(description은 그대로 둡니다). 프롬프트는 "당신은 ${attr(role)} 팀원입니다.${guide ? ` 마지막 작업: ${guide}.` : ""}" + ${context || !agentId ? "<context> + " : ""}사용자 말(<msg>)이고, 끝에 "사용자가 당신에게 직접 말하고 있습니다."를 붙입니다`;
   const steps = agentId
     ? [
         '1. SendMessage 도구가 없으면 ToolSearch("select:SendMessage")로 불러옵니다.',
@@ -30,7 +30,7 @@ export function buildRelayPrompt(input: RelayInput): string {
     `<aiws-relay to="${agentId ?? ""}" role="${attr(role)}">`,
     "사용자가 이 팀원에게 직접 보낸 말입니다. 당신은 전달만 합니다.",
     ...steps,
-    `<context>${context || "(없음)"}</context>`,
+    ...(agentId && !context ? [] : [`<context>${context || "(없음)"}</context>`]),
     `<msg>${message}</msg>`,
     "</aiws-relay>",
   ].join("\n");

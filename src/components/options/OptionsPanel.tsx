@@ -2,8 +2,6 @@
 
 import { useState } from "react";
 import { Volume2 } from "lucide-react";
-import { SyncPanel } from "@/components/memory/SyncPanel";
-import { HostManager } from "@/components/remote/HostManager";
 import { PageHeader } from "@/components/ui/PageHeader";
 import { Switch } from "@/components/ui/Switch";
 import { desktop, errorMessage } from "@/lib/desktop";
@@ -145,18 +143,6 @@ export function OptionsPanel() {
         />
       </section>
 
-      <section className="mt-6" aria-label="메모리 동기화">
-        <SyncPanel />
-      </section>
-
-      <section className="mt-6 rounded-xl border border-border bg-surface p-4" aria-label="원격 접속" data-testid="remote-hosts">
-        <h2 className="text-sm font-semibold">원격 접속 (SSH)</h2>
-        <p className="mt-1 mb-3 text-xs text-muted">
-          SSH로 다른 PC(Linux·Mac)의 폴더를 프로젝트로 열어 이 PC와 같은 방식으로 작업합니다. 새 프로젝트에서 “원격(SSH)”을 고르면 여기 등록한 PC를 쓸 수 있습니다. 키 인증만 지원하며, 원격 PC에는 Claude Code가
-          설치되어 있고 로그인되어 있어야 합니다. 공통 메모리는 항상 이 PC의 것을 씁니다.
-        </p>
-        <HostManager />
-      </section>
     </div>
   );
 }

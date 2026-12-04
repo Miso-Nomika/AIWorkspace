@@ -703,14 +703,6 @@ pub struct GitChange {
 
 #[derive(Serialize, Default)]
 #[serde(rename_all = "camelCase")]
-pub struct GitCommit {
-    hash: String,
-    message: String,
-    relative_time: String,
-}
-
-#[derive(Serialize, Default)]
-#[serde(rename_all = "camelCase")]
 pub struct GitStatus {
     is_repo: bool,
     branch: Option<String>,
@@ -718,7 +710,6 @@ pub struct GitStatus {
     ahead: u32,
     behind: u32,
     changes: Vec<GitChange>,
-    last_commit: Option<GitCommit>,
 }
 
 /// git 한 번의 결과 (로컬·원격 공통)
@@ -806,19 +797,7 @@ pub async fn git_status(app: AppHandle, root: String) -> Result<GitStatus, Strin
             // 저장소가 아닌 폴더
             return Ok(GitStatus::default());
         }
-        let mut status = parse_porcelain(&String::from_utf8_lossy(&out.stdout));
-        if let Ok(log) = git(root, &["log", "-1", "--format=%h%x1f%s%x1f%cr"]) {
-            let text = String::from_utf8_lossy(&log.stdout);
-            let parts: Vec<&str> = text.trim().splitn(3, '\u{1f}').collect();
-            if log.status.success() && parts.len() == 3 {
-                status.last_commit = Some(GitCommit {
-                    hash: parts[0].into(),
-                    message: parts[1].into(),
-                    relative_time: parts[2].into(),
-                });
-            }
-        }
-        Ok(status)
+        Ok(parse_porcelain(&String::from_utf8_lossy(&out.stdout)))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1162,9 +1141,6 @@ pub fn open_external_url(url: String) -> Result<(), String> {
 // 프로젝트를 열 때 없으면 만든다. 이미 있으면 절대 건드리지 않는다 (탐색기 외에 앱이 쓰는 유일한 프로젝트 파일).
 
 pub const STATUS_DOC: &str = "작업현황.md";
-/// 옛 표준 문서 — 작업현황.md가 없고 이 둘이 있으면 합쳐서 작업현황.md로 옮긴다
-pub const OLD_TODO_DOC: &str = "TODO.md";
-pub const OLD_SPEC_DOC: &str = "기능명세서.md";
 
 pub const PROJECT_DOCS: &[(&str, &str)] = &[(
     STATUS_DOC,
@@ -1201,40 +1177,6 @@ pub const PROJECT_DOCS: &[(&str, &str)] = &[(
 ",
 )];
 
-/// 제목 줄(`#`로 시작)을 한 단계 낮춘다. 코드 블록 안은 건드리지 않는다.
-fn demote_headings(text: &str) -> String {
-    let mut in_fence = false;
-    let mut out = Vec::new();
-    for line in text.replace("\r\n", "\n").lines() {
-        if line.trim_start().starts_with("```") {
-            in_fence = !in_fence;
-        }
-        if !in_fence && line.starts_with('#') {
-            out.push(format!("#{line}"));
-        } else {
-            out.push(line.to_string());
-        }
-    }
-    out.join("\n")
-}
-
-/// 첫 번째 `# 제목` 줄을 빼고 나머지 앞뒤 공백을 정리한다.
-fn without_title(text: &str) -> String {
-    let text = text.replace("\r\n", "\n");
-    let trimmed = text.trim_start();
-    match trimmed.strip_prefix("# ") {
-        Some(rest) => rest.split_once('\n').map_or(String::new(), |(_, body)| body.to_string()).trim().to_string(),
-        None => trimmed.trim().to_string(),
-    }
-}
-
-/// 옛 TODO.md·기능명세서.md 내용을 작업현황.md 구조(`# 작업 현황` → `## 할 일` → `## 구현된 기능`)로 합친다. 없는 쪽은 빈 내용.
-pub fn merge_status_doc(todo: Option<&str>, spec: Option<&str>) -> String {
-    let todo_body = todo.map(|t| demote_headings(&without_title(t))).unwrap_or_default();
-    let spec_body = spec.map(|s| demote_headings(&without_title(s))).unwrap_or_default();
-    format!("# 작업 현황\n\n## 할 일\n\n{}\n\n## 구현된 기능\n\n{}\n", todo_body.trim(), spec_body.trim())
-}
-
 /// 폴더 안에서 대소문자만 다른 이름까지 같은 문서로 보고 실제 경로를 찾는다 (Linux)
 fn find_doc(root: &Path, name: &str) -> Option<PathBuf> {
     let path = root.join(name);
@@ -1244,25 +1186,12 @@ fn find_doc(root: &Path, name: &str) -> Option<PathBuf> {
     fs::read_dir(root).ok()?.flatten().find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(name)).map(|e| e.path())
 }
 
-/// 작업현황.md가 없으면 만든다. 옛 TODO.md·기능명세서.md가 있으면 합쳐서 만들고, 새 파일을 쓴 뒤에만 옛 파일을 지운다(읽기·쓰기에 실패하면 아무것도 지우지 않는다).
-/// 만든 파일 이름 목록을 돌려준다.
+/// 작업현황.md가 없으면 만든다. 만든 파일 이름 목록을 돌려준다.
 pub fn ensure_docs_in(root: &Path) -> Result<Vec<String>, String> {
     if find_doc(root, STATUS_DOC).is_some() {
         return Ok(Vec::new());
     }
-    let old_todo = find_doc(root, OLD_TODO_DOC);
-    let old_spec = find_doc(root, OLD_SPEC_DOC);
-    let content = if old_todo.is_some() || old_spec.is_some() {
-        let read = |p: &Option<PathBuf>| -> Result<Option<String>, String> {
-            match p {
-                Some(p) => fs::read(p).map(|b| Some(String::from_utf8_lossy(&b).to_string())).map_err(|e| e.to_string()),
-                None => Ok(None),
-            }
-        };
-        merge_status_doc(read(&old_todo)?.as_deref(), read(&old_spec)?.as_deref())
-    } else {
-        PROJECT_DOCS[0].1.to_string()
-    };
+    let content = PROJECT_DOCS[0].1.to_string();
     // create_new: 동시에 다른 곳에서 만들었더라도 덮어쓰지 않는다
     match fs::OpenOptions::new().write(true).create_new(true).open(root.join(STATUS_DOC)) {
         Ok(mut file) => {
@@ -1275,13 +1204,10 @@ pub fn ensure_docs_in(root: &Path) -> Result<Vec<String>, String> {
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(Vec::new()),
         Err(e) => return Err(e.to_string()),
     }
-    for old in [old_todo, old_spec].into_iter().flatten() {
-        let _ = fs::remove_file(old);
-    }
     Ok(vec![STATUS_DOC.to_string()])
 }
 
-/// 등록된 프로젝트 폴더에 작업현황.md가 없으면 만든다 (옛 TODO.md·기능명세서.md는 합쳐서 옮긴다).
+/// 등록된 프로젝트 폴더에 작업현황.md가 없으면 만든다.
 #[tauri::command]
 pub async fn ensure_project_docs(app: AppHandle, root: String) -> Result<Vec<String>, String> {
     if let Some(remote) = crate::remote::ops::resolve(&app, &root).await? {

@@ -208,10 +208,9 @@ pub fn build_check_prompt(earlier: &[(String, String)], instruction: &str, repor
         "- 지금 지시에 [일하는 중 추가 지시]가 있으면 원래 지시와 함께 판정하고, 둘이 충돌하면 추가 지시를 따릅니다.",
         "- 코드 스타일·이름·품질은 판정하지 않고, 전체 리뷰도 하지 않습니다.",
         "- 파일에서 결과를 볼 수 없는 부분만 팀원 보고를 믿습니다.",
-        "- 보고가 길어 가운데가 생략됐다고 표시돼 있어도, 그것만으로 ok:false로 답하지 않습니다. 보고가 잘렸다·빠졌다고 판정하지 말고 파일 내용으로 판정합니다.",
         "- 지시한 것이 빠졌거나 일부만 됐거나 다르면, 또는 하지 말라고 한 것을 했으면 ok:false로 답합니다.",
         "- reason에는 무엇이 빠졌거나 다른지와 어떻게 고칠지를 팀원에게 주는 구체적인 지시로 씁니다(가능하면 파일 이름과 정확한 문구까지).",
-        "- 설명이나 코드 블록 표시 없이 JSON 객체 하나만 출력합니다:",
+        "- JSON 객체 하나만 출력합니다:",
         "{\"ok\":true}",
         "{\"ok\":false,\"reason\":\"<빠졌거나 다른 점, 팀원에게 주는 구체적인 지시로>\"}",
         "",
@@ -351,9 +350,26 @@ fn expand_home(path: &str) -> PathBuf {
     PathBuf::from(path)
 }
 
-/// 읽기 전용 도구만 쓰는 Haiku 실행 인자 (세션 저장 없음, 훅 전부 끔 — 이 확인이 또 다른 훅을 부르지 않게)
+/// 이 PC 사용자의 전역 지침(CLAUDE.md·rules)을 읽지 않게 하는 `--settings` 값 (Claude 설정 폴더 기준, 경로 구분자는 /)
+fn local_exclude_settings() -> String {
+    let dir = crate::memory::claude_config_dir().map(|d| d.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+    json!({ "claudeMdExcludes": [format!("{dir}/CLAUDE.md"), format!("{dir}/rules/**")] }).to_string()
+}
+
+/// 로컬 Haiku 실행 인자 (이 PC 사용자 설정 기준)
 pub fn check_args() -> Vec<String> {
-    [
+    check_args_with(&local_exclude_settings())
+}
+
+/// 읽기 전용 도구만 쓰는 Haiku 실행 인자. 세션 저장 없음, 사용자 설정(project,local만)·사용자 MCP·전역 지침(claudeMdExcludes)은 읽지 않고, 훅은 전부 끈다(이 확인이 또 다른 훅을 부르지 않게).
+/// exclude_settings: 전역 지침을 제외하는 `--settings` JSON (원격은 원격 홈 기준) — disableAllHooks와 한 객체로 합친다
+pub fn check_args_with(exclude_settings: &str) -> Vec<String> {
+    let mut settings: Value = serde_json::from_str(exclude_settings).unwrap_or_else(|_| json!({}));
+    if let Some(map) = settings.as_object_mut() {
+        map.insert("disableAllHooks".into(), Value::Bool(true));
+    }
+    let settings = settings.to_string();
+    let mut args: Vec<String> = [
         "-p",
         "--model",
         "haiku",
@@ -362,16 +378,18 @@ pub fn check_args() -> Vec<String> {
         "text",
         "--tools",
         "Read,Grep,Glob",
+        "--setting-sources",
+        "project,local",
+        "--strict-mcp-config",
         "--settings",
-        "{\"disableAllHooks\":true}",
-        "--allowedTools",
-        "Read",
-        "Grep",
-        "Glob",
     ]
     .iter()
     .map(|s| s.to_string())
-    .collect()
+    .collect();
+    args.push(settings);
+    // 가변 인자 옵션은 마지막
+    args.extend(["--allowedTools", "Read", "Grep", "Glob"].map(String::from));
+    args
 }
 
 fn run_haiku(prompt: &str, cwd: &Path) -> Result<String, String> {

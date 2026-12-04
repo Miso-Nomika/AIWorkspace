@@ -67,31 +67,22 @@ export function defaultHome(): HomeFile {
   return { version: 1, items: [] };
 }
 
-/** 예전에 앱에 들어 있던 시계·물가 위젯을 사용자 위젯 정의로 옮긴 것 (예전 home.json의 내장 항목을 읽을 때 쓴다) */
-export const CLOCK_DEF = { schema: WIDGET_SCHEMA, title: "현재 시각", blocks: [{ type: "clock" }] };
-export const MACRO_DEF = { schema: WIDGET_SCHEMA, title: "미국 소비자물가와 기준금리", blocks: [{ type: "macro" }] };
-const LEGACY_BUILTIN: Record<string, { def: unknown; size: Size }> = {
-  clock: { def: CLOCK_DEF, size: 2 },
-  macro: { def: MACRO_DEF, size: 3 },
-};
-
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
-/** 저장된 값을 홈 파일로 바로잡는다. 모양이 아예 틀리면 null(호출한 쪽이 원본을 따로 보관하고 기본값을 쓴다). 예전의 내장 시계·물가 항목은 사용자 위젯으로 바꾼다 */
+/** 저장된 값을 홈 파일로 바로잡는다. 모양이 아예 틀리면 null(호출한 쪽이 원본을 따로 보관하고 기본값을 쓴다). 내장(builtin) 항목은 버린다 */
 export function migrateHome(raw: unknown): HomeFile | null {
   if (!isObject(raw) || !Array.isArray(raw.items)) return null;
   const seen = new Set<string>();
   const items: HomeItem[] = [];
   for (const entry of raw.items) {
     if (!isObject(entry) || items.length >= HOME_MAX_ITEMS) continue;
-    const legacy = entry.kind === "builtin" && typeof entry.builtin === "string" && Object.prototype.hasOwnProperty.call(LEGACY_BUILTIN, entry.builtin) ? LEGACY_BUILTIN[entry.builtin] : null;
-    if (entry.kind === "builtin" && !legacy) continue; // 모르는 내장 항목은 버린다
+    if (entry.kind === "builtin") continue; // 앱 내장 항목은 더 이상 없다
     let id = typeof entry.id === "string" && ID_PATTERN.test(entry.id) ? entry.id : "";
     if (!id || seen.has(id)) id = `w${items.length + 1}-${seen.size + 1}`;
     while (seen.has(id)) id += "x";
     seen.add(id);
-    const size = SIZES.find((s) => s === entry.size) ?? legacy?.size ?? 1;
-    items.push({ id, size, hidden: entry.hidden === true, def: legacy ? legacy.def : entry.def, ...(isStamp(entry.updatedAt) ? { updatedAt: entry.updatedAt } : {}) });
+    const size = SIZES.find((s) => s === entry.size) ?? 1;
+    items.push({ id, size, hidden: entry.hidden === true, def: entry.def, ...(isStamp(entry.updatedAt) ? { updatedAt: entry.updatedAt } : {}) });
   }
   const home: HomeFile = { version: 1, items };
   if (Array.isArray(raw.deleted)) {

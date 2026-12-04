@@ -7,5 +7,9 @@ fn main() {
     aiworkspace_lib::run_subagent_check();
     return;
   }
+  // 이미지 생성 도구(`--image-gen`)로 불렸으면 창 없이 만들고 결과 한 줄만 출력한다
+  if aiworkspace_lib::image_gen_requested() {
+    std::process::exit(aiworkspace_lib::run_image_gen());
+  }
   aiworkspace_lib::run();
 }

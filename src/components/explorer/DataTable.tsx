@@ -9,10 +9,15 @@ interface Props {
   merges?: [number, number, number, number][];
   /** 확대·축소 (%) */
   zoom?: number;
+  /** 수식 칸 ("행:열" → 수식). 결과값이 빈 칸은 수식을 흐리게 보인다 */
+  formulas?: Map<string, string>;
+  /** 선택된 칸 ("행:열") 과 선택 알림 (엑셀 뷰어의 수식 줄용) */
+  selected?: string | null;
+  onSelect?: (r: number, c: number) => void;
 }
 
 /** 표 보기 (CSV·엑셀 공용, 읽기 전용): 첫 줄은 머리글, 왼쪽에 줄 번호 */
-export function DataTable({ rows, merges, zoom = 100 }: Props) {
+export function DataTable({ rows, merges, zoom = 100, formulas, selected, onSelect }: Props) {
   const [header, ...body] = rows;
   // 병합: 시작 칸에는 span을 주고, 가려지는 칸은 건너뛴다
   const { starts, hidden } = useMemo(() => {
@@ -29,9 +34,20 @@ export function DataTable({ rows, merges, zoom = 100 }: Props) {
     const key = `${r}:${c}`;
     if (hidden.has(key)) return null;
     const span = starts.get(key);
+    const formula = formulas?.get(key);
+    const ghost = !text && formula; // 결과값이 저장되지 않은 수식
     return (
-      <Tag key={c} rowSpan={span?.rowSpan} colSpan={span?.colSpan} className={className} title={text}>
-        {text ?? ""}
+      <Tag
+        key={c}
+        rowSpan={span?.rowSpan}
+        colSpan={span?.colSpan}
+        className={`${className}${selected === key ? " outline outline-1 -outline-offset-1 outline-accent" : ""}${ghost ? " italic text-muted/60" : ""}`}
+        title={ghost ? formula : text}
+        data-formula={formula ? "1" : undefined}
+        data-ghost={ghost ? "1" : undefined}
+        onClick={onSelect ? () => onSelect(r, c) : undefined}
+      >
+        {ghost ? formula : (text ?? "")}
       </Tag>
     );
   };

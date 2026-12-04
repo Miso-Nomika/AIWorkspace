@@ -9,10 +9,10 @@ use crate::workspace::{owned_root, OwnedRoot};
 #[derive(Serialize, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct InstructionItem {
-    /// "app" | "project" | "skill" | "library"
+    /// "app" | "project" | "skill" | "library" | "mcp"
     kind: &'static str,
     label: String,
-    /// 프로젝트 기준 상대 경로 (app은 None, library는 SKILL.md 절대 경로)
+    /// 프로젝트 기준 상대 경로 (app은 None, library는 SKILL.md 절대 경로, mcp는 보관함 파일 절대 경로)
     path: Option<String>,
     description: String,
 }
@@ -156,5 +156,14 @@ pub async fn instructions_list(app: AppHandle, root: String) -> Result<Vec<Instr
         .collect();
     library.sort_by(|a, b| a.label.to_lowercase().cmp(&b.label.to_lowercase()));
     items.extend(library);
+    // 앱 전체 MCP 서버 보관함 (스킬 보관함 항목 뒤, 이름순)
+    if let (Ok(dir), Ok(servers)) = (crate::mcp::library_dir(&app), crate::mcp::list_library(&app)) {
+        items.extend(servers.iter().map(|s| InstructionItem {
+            kind: "mcp",
+            label: s.name.clone(),
+            path: Some(dir.join(format!("{}.json", s.name)).to_string_lossy().to_string()),
+            description: crate::mcp::describe(s),
+        }));
+    }
     Ok(items)
 }

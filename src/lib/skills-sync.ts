@@ -17,6 +17,11 @@ export async function syncSkillsNow(): Promise<void> {
   } catch (error) {
     console.warn("[skills] 스킬 동기화를 건너뜁니다", error);
   }
+  try {
+    await desktop.mcpSync(settings.folder);
+  } catch (error) {
+    console.warn("[mcp] MCP 동기화를 건너뜁니다", error);
+  }
 }
 
 /** GitHub 링크의 스킬을 보관함에 설치하고, 설치됐으면 Drive 동기화를 한 번 맞춘다. 결과(installed=false·hasScripts=true)면 스크립트 확인 뒤 allowScripts=true로 다시 부른다 */

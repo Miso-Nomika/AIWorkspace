@@ -8,13 +8,13 @@ import { startHomeSync } from "@/lib/home-sync";
 import { syncSkillsNow } from "@/lib/skills-sync";
 import { startMusicSync } from "@/lib/music-sync";
 import { startUsage } from "@/lib/usage";
-import { cleanupLegacyData } from "@/lib/store";
+import { initPctSamples } from "@/lib/store";
 import { startUiPrefs } from "@/lib/ui-prefs";
 
-/** 앱 전체에서 한 번만 실행되는 백그라운드 작업: 이전 데이터 정리, 화면 설정 반영, 공통 메모리·음악·홈 위젯 동기화, 새 버전 확인, 플랜·사용량 확인 */
+/** 앱 전체에서 한 번만 실행되는 백그라운드 작업: 세션 % 추정값 불러오기, 화면 설정 반영, 공통 메모리·음악·홈 위젯 동기화, 새 버전 확인, 플랜·사용량 확인 */
 export function BackgroundServices() {
   useEffect(() => {
-    void cleanupLegacyData();
+    void initPctSamples();
     startUiPrefs();
     startMemorySync();
     startUpdateChecks();

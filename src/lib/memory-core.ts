@@ -84,14 +84,13 @@ export function applyLearned(text: string, items: LearnedItem[]): { text: string
   return { text: lines.join("\n"), changed };
 }
 
-/** 메모리 본문: 공통 글 + 프로젝트 이름별 묶음 */
+/** 메모리 본문: 공통 글 */
 export interface MemoryBody {
   text: string;
-  projects: Record<string, string>;
 }
 
-/** 학습 변경을 공통 글에 적용한다. projects는 옛 묶음이라 그대로 둔다 (더 이상 쓰지 않는다) */
+/** 학습 변경을 공통 글에 적용한다 */
 export function applyLearnedMemory(memory: MemoryBody, items: LearnedItem[]): MemoryBody & { changed: number } {
   const out = applyLearned(memory.text, items);
-  return { text: out.text, projects: memory.projects, changed: out.changed };
+  return { text: out.text, changed: out.changed };
 }

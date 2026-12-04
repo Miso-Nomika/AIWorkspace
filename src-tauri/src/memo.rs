@@ -56,6 +56,24 @@ fn write_in(dir: &Path, content: &str) -> Result<(), String> {
     })
 }
 
+/// 이 프로젝트의 시스템 지침 파일 경로 (agent.rs가 쓰고, 프로젝트를 지울 때 함께 지운다)
+pub(crate) fn instructions_file_in(base: &Path, project_id: &str) -> Result<PathBuf, String> {
+    if !is_valid_project_id(project_id) {
+        return Err("INVALID_PROJECT_ID".into());
+    }
+    Ok(base.join("memory").join("instructions").join(format!("{project_id}.md")))
+}
+
+/// 프로젝트의 메모 폴더와 지침 파일을 지운다 (없으면 무시)
+fn delete_project_in(base: &Path, project_id: &str) -> Result<(), String> {
+    delete_in(&memo_dir_in(base, project_id)?)?;
+    match fs::remove_file(instructions_file_in(base, project_id)?) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 fn delete_in(dir: &Path) -> Result<(), String> {
     match fs::remove_dir_all(dir) {
         Ok(()) => Ok(()),
@@ -79,7 +97,7 @@ pub fn memo_write(app: AppHandle, project_id: String, content: String) -> Result
 /// 프로젝트를 지울 때 그 메모 폴더를 지운다 (없으면 아무 일도 없다)
 #[tauri::command]
 pub fn memo_delete(app: AppHandle, project_id: String) -> Result<(), String> {
-    delete_in(&memo_dir_in(&data::base_dir(&app)?, &project_id)?)
+    delete_project_in(&data::base_dir(&app)?, &project_id)
 }
 
 #[cfg(test)]

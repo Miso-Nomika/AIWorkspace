@@ -9,6 +9,7 @@ import { useZoom } from "@/lib/use-zoom";
 import { attachProblem, classifyFile, MAX_CHAT_ATTACHMENTS } from "@/lib/chat-attach";
 import { needsRetry, type ChatMeta, type GeneralMessage } from "@/lib/chat-core";
 import { cancelChat, createChat, deleteAllChats, deleteChat, prepareAttachment, renameChat, retryLast, selectChat, sendMessage, setChatModel, setChatWeb, startFreshSession, useChatMessages, useChatRuntime, useChats, useRunningChats, useSelectedChatId, type DraftAttachment } from "@/lib/chat-store";
+import { CODEX_NEEDED, useCodexStatus } from "@/lib/codex-status";
 import { chatChoices, contextRatio, modelLabel, pickChatModel, shouldWarnContext, type ChatModelChoice, type CodexModelInfo } from "@/lib/chat-models";
 import type { ChatActivity } from "@/lib/chat-parse";
 import { confirmAction } from "@/lib/confirm";
@@ -172,6 +173,8 @@ function ChatView({ chat, choices }: { chat: ChatMeta; choices: ChatModelChoice[
   const { zoom, setZoom, bind } = useZoom("generalChat", { stickBottom: true });
   const bottomRef = useRef<HTMLDivElement>(null);
   const model = pickChatModel(chat.model, choices);
+  const codex = useCodexStatus();
+  const codexBlocked = codex.unavailable && model.startsWith("codex:");
   const ratio = contextRatio(chat.contextTokens, model, choices);
   const interrupted = !running && needsRetry(messages);
   const lastError = messages.length > 0 ? messages[messages.length - 1] : null;
@@ -218,7 +221,7 @@ function ChatView({ chat, choices }: { chat: ChatMeta; choices: ChatModelChoice[
 
   function submit() {
     const text = input.trim();
-    if ((!text && drafts.length === 0) || running || attachBusy) return;
+    if ((!text && drafts.length === 0) || running || attachBusy || codexBlocked) return;
     const sending = drafts;
     setInput("");
     setDrafts([]);
@@ -252,14 +255,19 @@ function ChatView({ chat, choices }: { chat: ChatMeta; choices: ChatModelChoice[
                 </option>
               ))}
             </optgroup>
-            <optgroup label="ChatGPT">
+            <optgroup label={codex.unavailable ? `ChatGPT (${CODEX_NEEDED})` : "ChatGPT"}>
               {choices.filter((c) => c.provider === "codex").map((c) => (
-                <option key={c.id} value={c.id}>
+                <option key={c.id} value={c.id} disabled={codex.unavailable}>
                   {c.label}
                 </option>
               ))}
             </optgroup>
           </select>
+          {codex.unavailable && (
+            <span className="text-[11px] text-amber-600" title="대시보드의 Codex 줄에서 설치·로그인을 확인하세요" data-testid="codex-unavailable">
+              {CODEX_NEEDED}
+            </span>
+          )}
         </label>
         <ZoomControl zoom={zoom} onChange={setZoom} label="채팅 확대·축소" testId="general-zoom" />
       </header>
@@ -408,7 +416,7 @@ function ChatView({ chat, choices }: { chat: ChatMeta; choices: ChatModelChoice[
             <Square className="size-4" />
           </button>
         ) : (
-          <button type="submit" disabled={(!input.trim() && drafts.length === 0) || attachBusy} aria-label="전송" data-testid="chat-send" className="rounded-lg bg-accent p-2.5 text-white disabled:opacity-40 dark:text-zinc-950">
+          <button type="submit" disabled={(!input.trim() && drafts.length === 0) || attachBusy || codexBlocked} aria-label="전송" data-testid="chat-send" className="rounded-lg bg-accent p-2.5 text-white disabled:opacity-40 dark:text-zinc-950">
             <SendHorizontal className="size-4" />
           </button>
         )}

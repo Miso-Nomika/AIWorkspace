@@ -5,6 +5,7 @@ import { CheckCircle2, FolderOpen, RefreshCw, XCircle } from "lucide-react";
 import { buttonGhost, buttonPrimary } from "@/components/ui/styles";
 import { useAgentStatuses } from "@/lib/agent-status";
 import { getAgent } from "@/lib/agents";
+import { useCodexStatus } from "@/lib/codex-status";
 import { desktop } from "@/lib/desktop";
 import { DEFAULT_SYNC, type SyncSettings } from "@/lib/memory-sync";
 import { usePlatform } from "@/lib/platform";
@@ -31,7 +32,7 @@ const THEMES: { id: Theme; label: string }[] = [
 
 /**
  * 새 PC에서 처음 실행할 때 필요한 설정을 한 화면에서 끝낸다.
- * Claude Code 확인 → Google Drive 동기화 폴더(자동 감지) → 전역 메모리 연동 → 테마.
+ * Claude Code 확인 → Google Drive 동기화 폴더(자동 감지) → 테마.
  * 동기화 폴더를 정하면 곧바로 다른 PC의 공통 메모리·테마를 받아온다. 프로젝트는 PC마다 따로 만든다.
  */
 export function SetupDialog() {
@@ -55,12 +56,12 @@ export function SetupDialog() {
 function SetupForm({ deviceName }: { deviceName: string | null }) {
   const ref = useRef<HTMLDialogElement>(null);
   const agents = useAgentStatuses();
+  const codex = useCodexStatus();
   const { theme, setTheme } = useTheme();
   const current = getStored<SyncSettings>("sync", DEFAULT_SYNC);
   const candidates = useAsync("setup-drive-candidates", () => desktop.memorySyncCandidates());
   const [folder, setFolder] = useState<string | null>(current.folder);
   const [touchedFolder, setTouchedFolder] = useState(false);
-  const [claudeGlobal, setClaudeGlobal] = useState<boolean | null>(null);
 
   useEffect(() => {
     const dialog = ref.current;
@@ -71,14 +72,12 @@ function SetupForm({ deviceName }: { deviceName: string | null }) {
   // 고르기 전에는 처음 찾은 Google Drive 폴더를 제안한다
   const chosenFolder = touchedFolder ? folder : (folder ?? found[0] ?? null);
   const installed = (id: "claude-code") => !!agents.find(id)?.installed;
-  // 전역 연동 기본값: Claude Code가 설치되어 있으면 켠다
-  const claude = claudeGlobal ?? (current.claudeGlobal || installed("claude-code"));
 
   const close = (status: SetupState["status"]) => {
     setStored<SetupState>("setup", { status, completedAt: new Date().toISOString() });
   };
   const finish = () => {
-    setStored<SyncSettings>("sync", { ...current, folder: chosenFolder, claudeGlobal: claude });
+    setStored<SyncSettings>("sync", { folder: chosenFolder });
     close("done");
   };
   const pick = async () => {
@@ -112,8 +111,8 @@ function SetupForm({ deviceName }: { deviceName: string | null }) {
           <section className="flex flex-col gap-2">
             <div className="flex items-center gap-2">
               <h3 className="font-medium">1. Claude Code</h3>
-              <button onClick={agents.refresh} disabled={agents.loading} className="ml-auto inline-flex items-center gap-1 text-xs text-accent hover:underline disabled:opacity-40">
-                <RefreshCw className={`size-3 ${agents.loading ? "animate-spin" : ""}`} aria-hidden />
+              <button onClick={() => { agents.refresh(); codex.recheck(); }} disabled={agents.loading || codex.loading} className="ml-auto inline-flex items-center gap-1 text-xs text-accent hover:underline disabled:opacity-40">
+                <RefreshCw className={`size-3 ${agents.loading || codex.loading ? "animate-spin" : ""}`} aria-hidden />
                 다시 확인
               </button>
             </div>
@@ -131,6 +130,29 @@ function SetupForm({ deviceName }: { deviceName: string | null }) {
             </ul>
             {!installed("claude-code") && !agents.loading && (
               <p className="text-xs text-muted">대화에는 Claude Code가 필요합니다. 설치하고 터미널에서 한 번 로그인한 뒤 &lsquo;다시 확인&rsquo;을 누르세요.</p>
+            )}
+            <ul className="flex flex-col gap-1" data-testid="setup-codex">
+              <li className="flex items-center gap-2 text-xs">
+                {codex.ready ? <CheckCircle2 className="size-4 text-green-600" aria-hidden /> : <XCircle className="size-4 text-muted" aria-hidden />}
+                <span className="font-medium">Codex</span>
+                <span className="text-muted" data-testid="setup-codex-status">
+                  {codex.loading && !codex.status ? "확인 중…" : codex.ready ? (codex.status?.version ?? "설치됨") : codex.status?.installed ? "로그인 필요" : "설치되지 않음"}
+                </span>
+              </li>
+            </ul>
+            {codex.unavailable && !codex.loading && (
+              <p className="text-xs text-muted">
+                Codex는 ChatGPT 모델 채팅과 이미지 생성에만 필요합니다 (없어도 나머지는 쓸 수 있습니다).{" "}
+                {codex.status?.installed ? (
+                  <>
+                    터미널에서 <code className="font-mono">codex login</code>으로 로그인한 뒤 &lsquo;다시 확인&rsquo;을 누르세요.
+                  </>
+                ) : (
+                  <>
+                    <code className="font-mono">npm install -g @openai/codex</code>로 설치하고 <code className="font-mono">codex login</code>으로 로그인한 뒤 &lsquo;다시 확인&rsquo;을 누르세요.
+                  </>
+                )}
+              </p>
             )}
           </section>
 
@@ -162,16 +184,7 @@ function SetupForm({ deviceName }: { deviceName: string | null }) {
           </section>
 
           <section className="flex flex-col gap-1.5">
-            <h3 className="font-medium">3. 에이전트 연동</h3>
-            <p className="text-xs text-muted">AIWorkspace에서 실행하는 Claude Code는 항상 공통 메모리를 참고합니다. AIWorkspace 밖에서 쓸 때도 참고하게 하려면:</p>
-            <label className="flex items-center gap-2 text-xs">
-              <input type="checkbox" checked={claude} onChange={(e) => setClaudeGlobal(e.target.checked)} />
-              Claude Code 전역 메모리(<span className="font-mono">~/.claude/CLAUDE.md</span>)에 반영
-            </label>
-          </section>
-
-          <section className="flex flex-col gap-1.5">
-            <h3 className="font-medium">4. 테마</h3>
+            <h3 className="font-medium">3. 테마</h3>
             <div role="radiogroup" aria-label="테마" className="flex gap-2">
               {THEMES.map((t) => (
                 <button

@@ -4,7 +4,7 @@
 // 작업 박스(조사·팀원 호출·직접 수정·정리)를 오른쪽으로 잇고, 맨 오른쪽에 지침 목록. 각 박스 아래에 그 작업에 불린 팀원 노드를 세로선으로 잇는다. 늘 보이며(일이 없으면 점선 자리표시),
 // 아래 가장자리를 끌어 높이를 바꾸고 접을 수 있다(ui-prefs에 저장). 데이터는 ChatPanel이 TeamContext에 올린 live.
 
-import { Check, ChevronDown, ChevronRight, Circle, CircleAlert, Loader2, Pause, Plus, Search, Square } from "lucide-react";
+import { Check, ChevronDown, ChevronRight, Circle, CircleAlert, Loader2, Pause, Plus, RefreshCw, Search, Square } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ZoomControl } from "@/components/ZoomControl";
 import { modelLabel } from "@/lib/models";
@@ -13,7 +13,12 @@ import { numberRoles, teamStateLabel, type TeamState } from "@/lib/team-status";
 import type { Project } from "@/lib/types";
 import { FLOW_MAX, FLOW_MIN, FLOW_SIDE_MAX, FLOW_SIDE_MIN, FLOW_TEAM_MAX, FLOW_TEAM_MIN, normalizeFlowHeight, normalizeFlowSideWidth, normalizeFlowTeamWidth, useUiState } from "@/lib/ui-prefs";
 import { useZoom } from "@/lib/use-zoom";
-import { desktop, type InstructionItem } from "@/lib/desktop";
+import { desktop, type InstructionItem, type McpServer } from "@/lib/desktop";
+import { CODEX_NEEDED, useCodexStatus } from "@/lib/codex-status";
+import { useImageGen } from "@/lib/image-gen-store";
+import { enableMcp, useEnabledMcp, useInstructionTab } from "@/lib/mcp-store";
+import { isPlaceholder, mcpFixPrompt, mcpInstallError, mcpTestErrorText } from "@/lib/mcp-install";
+import { testMcp, useMcpTests } from "@/lib/mcp-test";
 import { librarySkillPath, useEnabledSkills } from "@/lib/skills-store";
 import { installSkillFromUrl, syncSkillsNow } from "@/lib/skills-sync";
 import { skillInstallError } from "@/lib/skills-install";
@@ -197,14 +202,21 @@ type ModelChange = (model: Pick<Project, "leadModel">) => void;
 /** 공통 메모리를 뷰어에 보일 가상 문서 경로 (앱 지침과 같은 방식) */
 export const MEMORY_INSTRUCTIONS_PATH = "공통 메모리 · MEMORY.md";
 
-type ListItem = Omit<InstructionItem, "kind"> & { kind: InstructionItem["kind"] | "memory" };
+type ListItem = Omit<InstructionItem, "kind"> & { kind: InstructionItem["kind"] | "memory" | "tool" };
 
-const KIND_LABEL: Record<ListItem["kind"], string> = { app: "앱", memory: "메모리", project: "프로젝트", skill: "스킬", library: "스킬" };
+const KIND_LABEL: Record<ListItem["kind"], string> = { app: "앱", memory: "메모리", project: "프로젝트", skill: "스킬", library: "스킬", mcp: "MCP", tool: "도구" };
 
 /** "지침" 탭: 앱 지침·프로젝트 CLAUDE.md·프로젝트 스킬·스킬 보관함(프로젝트별 켬/끔). 파일 감시 신호(refreshKey)와 총괄 실행 시작·끝에 다시 읽는다 (주기 폴링 없음) */
 function InstructionList({ projectId, root, refreshKey, running, onOpen }: { projectId: string; root: string | null; refreshKey: number; running: boolean; onOpen: (path: string | null) => void }) {
   const [items, setItems] = useState<InstructionItem[]>([]);
   const { enabled, toggle } = useEnabledSkills(projectId);
+  const { enabled: mcpEnabled, toggle: mcpToggle } = useEnabledMcp(projectId);
+  const mcpState = useMcpTests(root);
+  const { sendToChat } = useTeam();
+  const [mcpOpen, setMcpOpen] = useState<string | null>(null);
+  const { tab, setTab } = useInstructionTab();
+  const imageGen = useImageGen(projectId);
+  const codex = useCodexStatus();
   const [syncedAt, setSyncedAt] = useState(0);
   const [highlight, setHighlight] = useState<string | null>(null);
   useEffect(() => {
@@ -232,14 +244,60 @@ function InstructionList({ projectId, root, refreshKey, running, onOpen }: { pro
   const base: InstructionItem[] = items.length ? items : [{ kind: "app", label: "앱 지침", path: null, description: "AIWorkspace가 Claude에게 넘기는 지침" }];
   const memoryItem: ListItem = { kind: "memory", label: "공통 메모리", path: MEMORY_INSTRUCTIONS_PATH, description: "모든 프로젝트에 적용되는 공통 메모리" };
   const appAt = base.findIndex((it) => it.kind === "app");
-  const shown: ListItem[] = [...base.slice(0, appAt + 1), memoryItem, ...base.slice(appAt + 1)];
+  const withMemory: ListItem[] = [...base.slice(0, appAt + 1), memoryItem, ...base.slice(appAt + 1)];
+  // 위 탭 두 개: 기술문서(앱 지침·메모리·CLAUDE.md·스킬) / MCP
+  const mcpItems = withMemory.filter((it) => it.kind === "mcp");
+  const mcpOn = mcpItems.filter((it) => mcpEnabled.includes(it.label)).length;
+  const mcpFailed = mcpItems.some((it) => mcpState(it.label)?.status === "failed");
+  const toolItem: ListItem = { kind: "tool", label: "이미지 생성 (Codex)", path: null, description: "Codex로 이미지를 만들어 프로젝트에 저장하는 도구" };
+  const shown: ListItem[] = tab === "mcp" ? mcpItems : [...withMemory.filter((it) => it.kind !== "mcp"), toolItem];
+  const tabs: { id: "docs" | "mcp"; label: string }[] = [
+    { id: "docs", label: "기술문서" },
+    { id: "mcp", label: "MCP" },
+  ];
   return (
-    <ul className="flex flex-col gap-1" data-testid="instruction-list">
+    <div className="flex flex-col gap-1">
+    <div role="tablist" aria-label="지침 분류" className="grid min-w-0 grid-cols-2 gap-1 whitespace-nowrap" data-testid="instruction-tabs">
+      {tabs.map((t) => (
+        <button
+          key={t.id}
+          type="button"
+          role="tab"
+          id={`instruction-tab-${t.id}`}
+          aria-selected={tab === t.id}
+          tabIndex={tab === t.id ? 0 : -1}
+          onClick={() => setTab(t.id)}
+          onKeyDown={(e) => {
+            if (e.key !== "ArrowLeft" && e.key !== "ArrowRight" && e.key !== "Home" && e.key !== "End") return;
+            e.preventDefault();
+            const next = e.key === "Home" ? "docs" : e.key === "End" ? "mcp" : t.id === "docs" ? "mcp" : "docs";
+            setTab(next);
+            document.getElementById(`instruction-tab-${next}`)?.focus();
+          }}
+          className={`flex min-w-0 items-center justify-center gap-1 overflow-hidden rounded px-1.5 py-0.5 text-[11px] leading-4 ${tab === t.id ? "bg-accent/15 font-medium text-foreground" : "text-muted hover:text-foreground"}`}
+          data-testid={`instruction-tab-${t.id}`}
+        >
+          {t.label}
+          {t.id === "mcp" && (
+            <>
+              <span className="text-[10px] text-muted" data-testid="instruction-tab-mcp-count">
+                {mcpOn}/{mcpItems.length}
+              </span>
+              {mcpFailed && <span className="size-1.5 shrink-0 rounded-full bg-red-600" role="img" aria-label="연결 시험 실패 있음" data-testid="instruction-tab-mcp-fail" />}
+            </>
+          )}
+        </button>
+      ))}
+    </div>
+    <ul className="flex flex-col gap-1" data-testid="instruction-list" role="tabpanel" aria-labelledby={`instruction-tab-${tab}`}>
       {shown.map((it) => (
-        <li key={`${it.kind}:${it.path ?? ""}`} className={`flex min-w-0 items-center gap-1 rounded border transition-colors hover:bg-background ${it.kind === "library" && it.label === highlight ? "border-accent bg-accent/10" : "border-border bg-surface"}`}>
+        <li key={`${it.kind}:${it.path ?? ""}`} className={`flex min-w-0 flex-wrap items-center gap-1 rounded border transition-colors hover:bg-background ${it.kind === "library" && it.label === highlight ? "border-accent bg-accent/10" : "border-border bg-surface"}`}>
           <button
             type="button"
-            onClick={() => onOpen(it.kind === "library" ? librarySkillPath(it.label) : it.path)}
+            onClick={() => {
+              if (it.kind === "mcp" && mcpState(it.label)?.status === "failed") setMcpOpen((cur) => (cur === it.label ? null : it.label));
+              else if (it.kind !== "tool") onOpen(it.kind === "library" ? librarySkillPath(it.label) : it.path);
+            }}
             title={`${it.label}${it.description ? ` — ${it.description}` : ""} (눌러서 뷰어로 보기)`}
             className="block min-w-0 flex-1 px-1 py-0.5 text-left text-[11px] leading-4"
             data-testid="instruction-item"
@@ -263,12 +321,135 @@ function InstructionList({ projectId, root, refreshKey, running, onOpen }: { pro
               <span className="size-2.5 rounded-full bg-white" aria-hidden />
             </button>
           )}
+          {it.kind === "tool" && (() => {
+            const blocked = codex.unavailable && !imageGen.enabled;
+            const title = blocked ? `${CODEX_NEEDED} — 대시보드의 Codex 줄에서 확인하세요` : imageGen.enabled ? "이 프로젝트에서 켜짐 (눌러서 끄기)" : "이 프로젝트에서 꺼짐 (눌러서 켜기)";
+            return (
+              <>
+                {blocked && (
+                  <span className="shrink-0 text-[10px] leading-4 text-amber-600" data-testid="image-gen-reason">
+                    {CODEX_NEEDED}
+                  </span>
+                )}
+                <button
+                  type="button"
+                  onClick={() => !blocked && imageGen.toggle()}
+                  aria-pressed={imageGen.enabled}
+                  aria-disabled={blocked}
+                  aria-label={`이미지 생성 도구 ${imageGen.enabled ? "끄기" : "켜기"}`}
+                  title={title}
+                  className={`mr-1 inline-flex h-3.5 w-6 shrink-0 items-center rounded-full px-0.5 transition-colors ${blocked ? "cursor-not-allowed opacity-40" : ""} ${imageGen.enabled ? "justify-end bg-accent" : "justify-start bg-border"}`}
+                  data-testid="image-gen-toggle"
+                >
+                  <span className="size-2.5 rounded-full bg-white" aria-hidden />
+                </button>
+              </>
+            );
+          })()}
+          {it.kind === "mcp" && (() => {
+            const st = mcpState(it.label);
+            return (
+              <>
+                {st?.status === "testing" && <Loader2 className="size-3 shrink-0 animate-spin text-muted" aria-label={`${it.label} 시험 중`} data-testid="mcp-status" data-state="testing" />}
+                {st?.status === "ok" && (
+                  <span title={st.server ? `연결됨 — ${st.server}` : "연결됨"} aria-label={`${it.label} 연결됨`} className="shrink-0 text-[11px] leading-4 text-green-600" data-testid="mcp-status" data-state="ok">
+                    ✓
+                  </span>
+                )}
+                {st?.status === "failed" && (
+                  <button
+                    type="button"
+                    onClick={() => setMcpOpen((cur) => (cur === it.label ? null : it.label))}
+                    title={`연결 실패 — ${mcpTestErrorText(st.error)}`}
+                    aria-label={`${it.label} 연결 실패 내용 보기`}
+                    className="shrink-0 text-[11px] leading-4 text-red-600"
+                    data-testid="mcp-status"
+                    data-state="failed"
+                  >
+                    ✗
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => root && void testMcp(root, it.label)}
+                  disabled={!root || st?.status === "testing"}
+                  aria-label={`${it.label} 연결 시험`}
+                  title="다시 시험"
+                  className="inline-flex size-4 shrink-0 items-center justify-center rounded text-muted hover:text-foreground disabled:opacity-40"
+                  data-testid="mcp-retest"
+                >
+                  <RefreshCw className="size-3" aria-hidden />
+                </button>
+              </>
+            );
+          })()}
+          {it.kind === "mcp" && (
+            <button
+              type="button"
+              onClick={() => mcpToggle(it.label)}
+              aria-pressed={mcpEnabled.includes(it.label)}
+              aria-label={`${it.label} MCP ${mcpEnabled.includes(it.label) ? "끄기" : "켜기"}`}
+              title={mcpEnabled.includes(it.label) ? "이 프로젝트에서 켜짐 (눌러서 끄기)" : "이 프로젝트에서 꺼짐 (눌러서 켜기)"}
+              className={`mr-1 inline-flex h-3.5 w-6 shrink-0 items-center rounded-full px-0.5 transition-colors ${mcpEnabled.includes(it.label) ? "justify-end bg-accent" : "justify-start bg-border"}`}
+              data-testid="mcp-toggle"
+            >
+              <span className="size-2.5 rounded-full bg-white" aria-hidden />
+            </button>
+          )}
+          {it.kind === "mcp" && mcpOpen === it.label && (() => {
+            const st = mcpState(it.label);
+            if (st?.status !== "failed") return null;
+            return (
+              <div className="flex w-full flex-col gap-1 px-1 pb-1 text-[10px] leading-4" data-testid="mcp-error">
+                <span className="text-red-600">
+                  {st.error} — {mcpTestErrorText(st.error)}
+                </span>
+                {st.stderr.trim() && (
+                  <pre className="max-h-24 overflow-auto whitespace-pre-wrap break-all rounded bg-background p-1 font-mono text-[10px] leading-4" data-testid="mcp-stderr">
+                    {st.stderr}
+                  </pre>
+                )}
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => sendToChat(mcpFixPrompt(it.label, st.error, st.stderr, it.path))}
+                    aria-label={`${it.label} AI에게 맡기기`}
+                    className="rounded bg-accent px-1 text-white hover:opacity-90"
+                    data-testid="mcp-delegate"
+                  >
+                    AI에게 맡기기
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => root && void testMcp(root, it.label)}
+                    aria-label={`${it.label} 다시 시험`}
+                    className="rounded px-1 text-muted hover:text-foreground"
+                  >
+                    다시 시험
+                  </button>
+                </div>
+              </div>
+            );
+          })()}
         </li>
       ))}
-      <li className="list-none">
-        <SkillAdd onInstalled={(name) => { setHighlight(name); setSyncedAt(Date.now()); }} />
-      </li>
+      {tab === "docs" ? (
+        <li className="list-none">
+          <SkillAdd onInstalled={(name) => { setHighlight(name); setSyncedAt(Date.now()); }} />
+        </li>
+      ) : (
+        <li className="list-none">
+          <McpAdd
+            projectId={projectId}
+            onSaved={(names) => {
+              setSyncedAt(Date.now());
+              if (root) for (const n of names) void testMcp(root, n);
+            }}
+          />
+        </li>
+      )}
     </ul>
+    </div>
   );
 }
 
@@ -367,6 +548,189 @@ function SkillAdd({ onInstalled }: { onInstalled: (name: string) => void }) {
       )}
       {error && (
         <p className="px-1 text-[10px] leading-4 text-red-600" data-testid="skill-add-error">
+          {error}
+        </p>
+      )}
+    </div>
+  );
+}
+
+/** 서버의 값 칸(env·headers) 중 채워야 하는 것의 키 */
+const fieldKey = (i: number, kind: "env" | "headers", k: string) => `${i}\u0000${kind}\u0000${k}`;
+
+/** 목록 맨 끝 "MCP 추가": GitHub 링크·mcpServers JSON·claude mcp add 한 줄 → 확인 화면(빈 값 입력) → 저장 */
+function McpAdd({ projectId, onSaved }: { projectId: string; onSaved: (names: string[]) => void }) {
+  const [open, setOpen] = useState(false);
+  const [text, setText] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [servers, setServers] = useState<McpServer[] | null>(null);
+  const [values, setValues] = useState<Record<string, string>>({});
+  const [existing, setExisting] = useState<string[]>([]);
+  const [askOverwrite, setAskOverwrite] = useState(false);
+  const close = () => {
+    setOpen(false);
+    setText("");
+    setError("");
+    setServers(null);
+    setValues({});
+    setExisting([]);
+    setAskOverwrite(false);
+  };
+  const find = async () => {
+    const value = text.trim();
+    if (!value || busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      const found = value.startsWith("https://github.com/") ? await desktop.mcpFetchUrl(value) : await desktop.mcpParse(value);
+      if (!found.length) throw new Error("NO_MCP_CONFIG");
+      const saved = await desktop.mcpList().catch(() => [] as McpServer[]);
+      const initial: Record<string, string> = {};
+      found.forEach((s, i) => {
+        for (const kind of ["env", "headers"] as const) {
+          for (const [k, v] of Object.entries(s[kind] ?? {})) if (isPlaceholder(v)) initial[fieldKey(i, kind, k)] = "";
+        }
+      });
+      setValues(initial);
+      setExisting(found.map((s) => s.name).filter((n) => saved.some((x) => x.name === n)));
+      setServers(found);
+    } catch (e) {
+      setError(mcpInstallError(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const save = async (overwrite: boolean) => {
+    if (!servers || busy) return;
+    if (existing.length && !overwrite) {
+      setAskOverwrite(true);
+      return;
+    }
+    setBusy(true);
+    setError("");
+    try {
+      const final = servers.map((s, i) => {
+        const out: McpServer = { ...s };
+        for (const kind of ["env", "headers"] as const) {
+          const map = s[kind];
+          if (map) out[kind] = Object.fromEntries(Object.entries(map).map(([k, v]) => [k, isPlaceholder(v) ? (values[fieldKey(i, kind, k)] ?? "") : v]));
+        }
+        return out;
+      });
+      await desktop.mcpSave(final);
+      enableMcp(projectId, final.map((s) => s.name));
+      await syncSkillsNow();
+      close();
+      onSaved(final.map((s) => s.name));
+    } catch (e) {
+      setError(mcpInstallError(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  if (!open) {
+    return (
+      <button
+        type="button"
+        onClick={() => setOpen(true)}
+        className="flex w-full items-center gap-1 rounded border border-dashed border-border px-1 py-0.5 text-left text-[11px] leading-4 text-muted hover:bg-background hover:text-foreground"
+        data-testid="mcp-add"
+      >
+        <Plus className="size-3 shrink-0" aria-hidden />
+        MCP 추가
+      </button>
+    );
+  }
+  return (
+    <div className="flex flex-col gap-0.5">
+      {!servers ? (
+        <div className="flex min-w-0 items-start gap-1 rounded border border-border bg-surface px-1 py-0.5">
+          <textarea
+            autoFocus
+            value={text}
+            onChange={(e) => {
+              setText(e.target.value);
+              setError("");
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") close();
+            }}
+            disabled={busy}
+            rows={3}
+            placeholder="GitHub 링크, mcpServers JSON, claude mcp add … 한 줄"
+            aria-label="MCP 설정"
+            className="min-w-0 flex-1 resize-none bg-transparent text-[11px] leading-4 outline-none placeholder:text-muted"
+            data-testid="mcp-add-input"
+          />
+          <button
+            type="button"
+            onClick={() => void find()}
+            disabled={busy || !text.trim()}
+            aria-label="MCP 설정 확인"
+            title="설정 확인"
+            className="inline-flex size-4 shrink-0 items-center justify-center rounded text-muted hover:text-foreground disabled:opacity-40"
+            data-testid="mcp-add-submit"
+          >
+            {busy ? <Loader2 className="size-3 animate-spin" aria-hidden /> : <Plus className="size-3" aria-hidden />}
+          </button>
+        </div>
+      ) : (
+        <div className="flex flex-col gap-1 rounded border border-border bg-surface px-1 py-0.5" data-testid="mcp-add-confirm">
+          {servers.map((s, i) => (
+            <div key={`${s.name}:${i}`} className="flex min-w-0 flex-col gap-0.5 text-[10px] leading-4">
+              <span className="truncate text-[11px] font-medium" title={s.name}>
+                {s.name}
+                {existing.includes(s.name) && <span className="ml-1 text-muted">(이미 있음)</span>}
+              </span>
+              <span className="break-all text-muted">{s.type === "stdio" ? s.command : s.url}</span>
+              {!!s.args?.length && <span className="break-all text-muted">인자: {s.args.join(" ")}</span>}
+              {(["env", "headers"] as const).flatMap((kind) =>
+                Object.entries(s[kind] ?? {}).map(([k, v]) =>
+                  isPlaceholder(v) ? (
+                    <label key={`${kind}:${k}`} className="flex min-w-0 items-center gap-1">
+                      <span className="shrink-0 text-muted">{k}</span>
+                      <input
+                        type="password"
+                        value={values[fieldKey(i, kind, k)] ?? ""}
+                        onChange={(e) => setValues((cur) => ({ ...cur, [fieldKey(i, kind, k)]: e.target.value }))}
+                        placeholder={v || "값 입력"}
+                        aria-label={`${s.name} ${k} 값`}
+                        autoComplete="off"
+                        className="min-w-0 flex-1 rounded border border-border bg-background px-1 text-[11px] leading-4 outline-none placeholder:text-muted"
+                      />
+                    </label>
+                  ) : (
+                    <span key={`${kind}:${k}`} className="truncate text-muted">
+                      {k}: {"•".repeat(Math.min(v.length, 8))}
+                    </span>
+                  ),
+                ),
+              )}
+            </div>
+          ))}
+          {askOverwrite && (
+            <p className="text-[10px] leading-4 text-muted">이미 있는 이름({existing.join(", ")})입니다. 덮어쓸까요?</p>
+          )}
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => void save(askOverwrite)}
+              disabled={busy}
+              aria-label={askOverwrite ? "MCP 덮어쓰기" : "MCP 저장"}
+              className="rounded bg-accent px-1 text-[10px] leading-4 text-white hover:opacity-90 disabled:opacity-40"
+              data-testid="mcp-add-save"
+            >
+              {busy ? "저장 중…" : askOverwrite ? "덮어쓰기" : "저장"}
+            </button>
+            <button type="button" onClick={close} disabled={busy} aria-label="MCP 추가 취소" className="rounded px-1 text-[10px] leading-4 text-muted hover:text-foreground">
+              취소
+            </button>
+          </div>
+        </div>
+      )}
+      {error && (
+        <p className="px-1 text-[10px] leading-4 text-red-600" data-testid="mcp-add-error">
           {error}
         </p>
       )}

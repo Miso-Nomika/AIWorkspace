@@ -153,7 +153,7 @@ pub fn skills_read(app: AppHandle, name: String) -> Result<String, String> {
 }
 
 /// 설정(sync.json)의 동기화 폴더와 같은지 확인하고, 그 안의 전용 폴더(.AIWorkspace)를 돌려준다
-fn sync_base(app: &AppHandle, folder: &str) -> Result<PathBuf, String> {
+pub(crate) fn sync_base(app: &AppHandle, folder: &str) -> Result<PathBuf, String> {
     let configured = data::load(app, "sync").and_then(|v| v.get("folder").and_then(|f| f.as_str()).map(String::from)).ok_or("SYNC_NOT_CONFIGURED")?;
     if configured != folder {
         return Err("SYNC_NOT_CONFIGURED".into());
@@ -221,8 +221,17 @@ fn safe_run_id(id: &str) -> String {
     id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect()
 }
 
-/// 이 실행에서 켠 스킬만 담은 임시 플러그인 폴더를 만든다 (`skills/run-<id>/`). 보관함에 없는 스킬은 건너뛴다. 실행이 끝나면 지운다
-pub(crate) fn make_run_plugin(app: &AppHandle, run_id: &str, enabled: &[String]) -> Result<PathBuf, String> {
+/// 앱 내장 스킬 하나를 실행별 플러그인에 쓴다 (`skills/<이름>/SKILL.md`). 보관함의 같은 이름 스킬보다 우선한다
+pub(crate) fn write_builtin_skill(plugin_dir: &Path, name: &str, content: &str) -> Result<(), String> {
+    let dir = plugin_dir.join("skills").join(name);
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    fs::write(dir.join("SKILL.md"), content).map_err(|e| e.to_string())
+}
+
+/// 이 실행에서 켠 스킬만 담은 임시 플러그인 폴더를 만든다 (`skills/run-<id>/`). 보관함에 없는 스킬은 건너뛴다. 실행이 끝나면 지운다.
+/// builtin: 앱 내장 스킬 (이름, SKILL.md 내용) — 켠 스킬이 없어도 이것 때문에 플러그인을 만든다
+pub(crate) fn make_run_plugin(app: &AppHandle, run_id: &str, enabled: &[String], builtin: &[(&str, String)]) -> Result<PathBuf, String> {
     let lib = library_skills_dir(app)?;
     let dir = data::base_dir(app)?.join("skills").join(format!("run-{}", safe_run_id(run_id)));
     if dir.exists() {
@@ -235,6 +244,9 @@ pub(crate) fn make_run_plugin(app: &AppHandle, run_id: &str, enabled: &[String])
         }
     }
     fs::create_dir_all(dir.join("skills")).map_err(|e| e.to_string())?;
+    for (name, content) in builtin {
+        write_builtin_skill(&dir, name, content)?;
+    }
     Ok(dir)
 }
 
@@ -268,7 +280,7 @@ const INSTALL_MAX_DIRS: usize = 100;
 const INSTALL_MAX_DEPTH: usize = 10;
 const INSTALL_MAX_BYTES: u64 = 5 * 1024 * 1024;
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(20);
-const INSTALL_AGENT: &str = concat!("AIWorkspace/", env!("CARGO_PKG_VERSION"), " (+https://github.com/Miso-Nomika/AIWorkspace)");
+pub(crate) const INSTALL_AGENT: &str = concat!("AIWorkspace/", env!("CARGO_PKG_VERSION"), " (+https://github.com/Miso-Nomika/AIWorkspace)");
 const SCRIPT_EXTS: [&str; 9] = ["sh", "ps1", "py", "js", "mjs", "ts", "bat", "cmd", "exe"];
 
 #[derive(Serialize, Debug, PartialEq)]
@@ -382,7 +394,7 @@ fn parse_listing(value: &serde_json::Value) -> Result<Vec<Entry>, String> {
         .collect())
 }
 
-async fn http_get(client: &reqwest::Client, url: reqwest::Url, accept: &str) -> Result<reqwest::Response, String> {
+pub(crate) async fn http_get(client: &reqwest::Client, url: reqwest::Url, accept: &str) -> Result<reqwest::Response, String> {
     let response = client.get(url).header(reqwest::header::ACCEPT, accept).send().await.map_err(|_| "NETWORK".to_string())?;
     let status = response.status();
     if status.as_u16() == 404 {
@@ -394,7 +406,7 @@ async fn http_get(client: &reqwest::Client, url: reqwest::Url, accept: &str) -> 
     Ok(response)
 }
 
-async fn read_capped(mut response: reqwest::Response, cap: usize) -> Result<Vec<u8>, String> {
+pub(crate) async fn read_capped(mut response: reqwest::Response, cap: usize) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|_| "NETWORK".to_string())? {
         if out.len() + chunk.len() > cap {

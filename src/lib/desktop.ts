@@ -5,7 +5,7 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { sshErrorMessage, type ClaudeLoginEvent, type ClaudeStatus, type SshDirListing, type SshHost, type SshTestReport } from "./ssh-core";
-import type { AgentId, FileNode, PermissionMode, RunModel } from "./types";
+import type { AgentId, FileNode, RunModel } from "./types";
 
 export interface AgentStatus {
   id: AgentId;
@@ -54,14 +54,45 @@ export interface AgentProcessRequest {
   root: string;
   prompt: string;
   sessionId?: string;
-  permissionMode: PermissionMode;
+  permissionMode: "default" | "acceptEdits"; // CLI에 넘기는 모드 (앱의 자동 승인은 acceptEdits로 실행)
   allowedTools: string[];
   leadModel?: RunModel;
   images?: { mediaType: string; data: string }[];
   /** 이 프로젝트에서 켠 스킬 보관함 스킬 이름 */
   enabledSkills?: string[];
+  /** 이 프로젝트에서 켠 MCP 서버 이름 (항상 --strict-mcp-config로 이 서버만 넘긴다) */
+  enabledMcp?: string[];
+  /** 이 프로젝트에서 이미지 생성 도구(Codex)를 켰는지 */
+  imageGen?: boolean;
   /** 프로젝트 ID — 로컬 실행에서 이 프로젝트의 개인 메모 폴더를 AI에게 열어 준다 */
   projectId?: string;
+}
+
+export interface McpServer {
+  name: string;
+  type: "stdio" | "http" | "sse";
+  command?: string;
+  args?: string[];
+  env?: Record<string, string>;
+  url?: string;
+  headers?: Record<string, string>;
+  updatedAt?: number;
+}
+
+/** Codex 상태 (준비됨 = installed && loggedIn) */
+export interface CodexStatus {
+  installed: boolean;
+  version?: string;
+  loggedIn: boolean;
+  detail?: string;
+}
+
+/** error: NOT_FOUND · SPAWN_FAILED · EXITED · TIMEOUT · BAD_RESPONSE · HTTP_ERROR · EXTERNAL_BLOCKED */
+export interface McpTestResult {
+  ok: boolean;
+  server?: string;
+  error?: string;
+  stderr: string;
 }
 
 /** GitHub 링크 스킬 설치 결과: installed=false이고 hasScripts=true면 스크립트 확인이 필요해 아무것도 쓰지 않은 것 */
@@ -78,11 +109,13 @@ export interface SheetData {
   hidden: boolean;
   rows: string[][];
   merges: [number, number, number, number][];
+  /** 수식이 있는 칸 [행, 열, "=수식"] (계산하지 않은 저장된 글자) */
+  formulas?: [number, number, string][];
   truncated: boolean;
   skipped: boolean;
 }
 export interface InstructionItem {
-  kind: "app" | "project" | "skill" | "library";
+  kind: "app" | "project" | "skill" | "library" | "mcp";
   label: string;
   /** 프로젝트 기준 상대 경로 (앱 지침은 null) */
   path: string | null;
@@ -100,7 +133,6 @@ export interface GitStatus {
   ahead: number;
   behind: number;
   changes: { status: string; path: string }[];
-  lastCommit: { hash: string; message: string; relativeTime: string } | null;
 }
 
 /** Rust가 바이트 그대로 보내는 채널 (ArrayBuffer 또는 숫자 배열로 도착) */
@@ -220,7 +252,7 @@ export const desktop = {
   /** 프로젝트 폴더 실시간 감시 시작 (이벤트 `project-fs-changed`). 시작하지 못하면 false → 주기적 확인으로 대신한다 */
   watchProject: (root: string) => invoke<boolean>("watch_project", { root }),
   unwatchProject: (root: string) => invoke<void>("unwatch_project", { root }),
-  /** 표준 문서(작업현황.md)가 없으면 만든다(옛 TODO.md·기능명세서.md는 합쳐 옮긴다). 만든 파일 이름 목록 */
+  /** 표준 문서(작업현황.md)가 없으면 만든다. 만든 파일 이름 목록 */
   ensureProjectDocs: (root: string) => invoke<string[]>("ensure_project_docs", { root }),
   /** 작업 흐름 "지침" 탭 목록: 앱 지침 · 프로젝트 CLAUDE.md · .claude/skills 스킬 */
   instructionsList: (root: string) => invoke<InstructionItem[]>("instructions_list", { root }),
@@ -232,8 +264,21 @@ export const desktop = {
    */
   skillsInstallUrl: (url: string, allowScripts: boolean) => invoke<SkillInstallResult>("skills_install_url", { url, allowScripts }),
   skillsRead: (name: string) => invoke<string>("skills_read", { name }),
+  /** 저장한 MCP 서버 목록 */
+  mcpList: () => invoke<McpServer[]>("mcp_list"),
+  /** README의 mcpServers JSON · claude mcp add 한 줄 · 단일 서버 JSON 글을 서버 목록으로 (오류: NO_MCP_CONFIG) */
+  mcpParse: (text: string) => invoke<McpServer[]>("mcp_parse", { text }),
+  /** GitHub 링크의 README에서 MCP 설정을 찾는다 (오류: NO_MCP_CONFIG · INVALID_URL · NOT_FOUND · NETWORK · EXTERNAL_BLOCKED) */
+  mcpFetchUrl: (url: string) => invoke<McpServer[]>("mcp_fetch_url", { url }),
+  /** 서버를 저장한다 (같은 이름은 덮어쓴다. 오류: BAD_NAME) */
+  mcpSave: (servers: McpServer[]) => invoke<void>("mcp_save", { servers }),
+  mcpSync: (folder: string) => invoke<void>("mcp_sync", { folder }),
+  /** 이 프로젝트 환경(로컬·원격)에서 서버를 띄워 MCP initialize를 시험한다 (최대 60초) */
+  mcpTest: (name: string, root: string) => invoke<McpTestResult>("mcp_test", { name, root }),
   /** 앱이 Claude에게 넘기는 지침 파일 내용 */
   detectAgents: () => invoke<AgentStatus[]>("agent_detect"),
+  /** Codex 설치·로그인 확인 (codex --version · codex login status) */
+  codexStatus: () => invoke<CodexStatus>("codex_status"),
   /** 원격 PC에 접속해 시험한다 (OS·git·claude·감시 방식). trust=true면 처음 보는 호스트의 키를 신뢰하고 접속한다 */
   sshTest: (host: SshHost, trust = false) => invoke<SshTestReport>("ssh_test", { host, trust }),
   /** 처음 접속하는 호스트의 키 지문(SHA256) — 신뢰하기 전에 사용자에게 보여 준다 */
@@ -331,12 +376,7 @@ export const desktop = {
   isTestRun: () => invoke<boolean>("is_test_run_cmd"),
   /** model: sonnet(기본) 또는 haiku — 도구 없이 한 번 실행한다 */
   memoryAnalyze: (prompt: string, model?: "haiku") => invoke<string>("memory_analyze", { prompt, model }),
-  memoryExport: (markdown: string, globalMarkdown: string, claudeGlobal: boolean) =>
-    invoke<{ path: string; claudeGlobal: string | null }>("memory_export", {
-      markdown,
-      globalMarkdown,
-      claudeGlobal,
-    }),
+  memoryExport: (markdown: string) => invoke<{ path: string }>("memory_export", { markdown }),
   /** 폴더 선택 대화상자. 취소하면 null */
   pickFolder: async (defaultPath?: string) => {
     const selected = await open({ directory: true, multiple: false, defaultPath });

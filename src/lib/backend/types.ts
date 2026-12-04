@@ -32,6 +32,10 @@ export interface AgentRunRequest {
   freshPrompt?: string;
   /** 이 프로젝트에서 켠 스킬 보관함 스킬 이름 */
   enabledSkills?: string[];
+  /** 이 프로젝트에서 켠 MCP 서버 이름 */
+  enabledMcp?: string[];
+  /** 이 프로젝트에서 이미지 생성 도구(Codex)를 켰는지 */
+  imageGen?: boolean;
 }
 
 /** 실행 중 화면에 보여줄 누적 상태 */

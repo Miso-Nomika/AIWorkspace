@@ -70,7 +70,6 @@ export function describeTool(name: string, input: Input, root: string): { label:
     case "TodoWrite":
       return { label: "할 일 목록 갱신" };
     case "Agent":
-    case "Task":
       return { label: `팀원 호출: ${String(input.description ?? "")}`, detail: clip(String(input.prompt ?? ""), 30) };
     case "SendMessage":
       return { label: "팀원에게 전달", detail: clip(String(input.message ?? ""), 30) };
@@ -148,7 +147,7 @@ export function createClaudeStreamParser(root: string, permissionLabel: string, 
   // 작업 흐름 박스를 만들 총괄 활동 기록
   const lead = { researched: false, agents: false, leadEdited: false, latest: "other" as AutoActivity["latest"] };
   const trackLead = (name: string) => {
-    if (name === "Agent" || name === "Task") {
+    if (name === "Agent") {
       lead.agents = true;
       lead.latest = "agent";
     } else if (LEAD_EDIT_TOOLS.has(name)) {

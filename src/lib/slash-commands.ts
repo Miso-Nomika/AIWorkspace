@@ -9,7 +9,7 @@ export interface SlashCommand {
 
 export const SLASH_COMMANDS: SlashCommand[] = [
   { name: "model", usage: "/model [sonnet|opus|fable]", hint: "총괄 모델 확인·변경" },
-  { name: "plan", usage: "/plan 요청 내용", hint: "코드는 바꾸지 않고 기획만 요청 (TODO에 정리)" },
+  { name: "plan", usage: "/plan 요청 내용", hint: "코드는 바꾸지 않고 기획만 요청 (작업현황.md에 정리)" },
   { name: "help", usage: "/help", hint: "명령 목록" },
 ];
 
@@ -42,7 +42,7 @@ export function matchSlash(input: string): SlashCommand[] {
 
 /** /plan 요청을 에이전트에 보낼 문장으로 (지침의 "기획만" 규칙이 적용된다) */
 export function planPrompt(request: string): string {
-  return `기획만 해줘. 코드는 바꾸지 말고 계획과 TODO 정리만 해줘: ${request}`;
+  return `기획만 해줘. 코드는 바꾸지 말고 계획과 작업현황.md 정리만 해줘: ${request}`;
 }
 
 export function helpText(): string {

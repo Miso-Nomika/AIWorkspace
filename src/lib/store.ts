@@ -9,17 +9,15 @@
 // - 동기화 대상: memories — 개인 취향 등 AI가 관리하는 글 한 덩어리. prefs — 테마.
 //   Google Drive 폴더로 모든 PC와 양방향 동기화한다 (memory-sync.ts, 나중에 쓴 쪽이 이김).
 
-import { useCallback, useEffect, useMemo } from "react";
+import { useCallback } from "react";
 import { desktop, isDesktop } from "./desktop";
 import { trimBeforePreviousBoundary } from "./chat-trim";
 import { claudeRecordsTarget } from "./claude-records";
-import { migrateProjects } from "./legacy";
 import { addPctSample, getPctSamples, PCT_SEED, runCost, setPctSamples, withModelSeen, type CostMark, type ModelSeen, type PctSamples } from "./models";
-import { mergeRoles, migrateMemberModels, removeRole, setRoleModel, type RosterRole } from "./team-roster";
+import { mergeRoles, removeRole, setRoleModel, type RosterRole } from "./team-roster";
 import { EMPTY_TEAM_CHAT, type TeamChatData } from "./team-thread";
-import { EMPTY_MEMORY, normalizeMemory } from "./memory-merge";
 import type { LearnedMemory } from "./memory-prompt";
-import { learnMemory, migrateMemoryStorage } from "./memory-store";
+import { learnMemory } from "./memory-store";
 import { getStored, newId, removeStored, setStored, useStoredState, whenStorageReady } from "./storage";
 import type { AgentId, ChatMessage, Project } from "./types";
 
@@ -115,19 +113,6 @@ export function useTeamRoster(projectId: string) {
   const addRoles = useCallback((roles: RosterRole[]) => setRoster((prev) => mergeRoles(prev, roles)), [setRoster]);
   const deleteRole = useCallback((name: string) => setRoster((prev) => removeRole(prev, name)), [setRoster]);
   const setModel = useCallback((name: string, model: string) => setRoster((prev) => setRoleModel(prev, name, model)), [setRoster]);
-  // 예전 프로젝트의 개발·테스트 모델 설정을 같은 이름의 역할로 한 번 옮기고 지운다
-  useEffect(() => {
-    if (!roster.length) return;
-    const projects = getStored<Project[]>("projects", EMPTY_PROJECTS);
-    const project = projects.find((p) => p.id === projectId);
-    if (!project?.memberModels) return;
-    const moved = migrateMemberModels(roster, project.memberModels);
-    if (moved !== roster) setRoster(moved);
-    setStored(
-      "projects",
-      projects.map((p) => (p.id === projectId ? { ...p, memberModels: undefined } : p)),
-    );
-  }, [roster, projectId, setRoster]);
   return { roster, addRoles, deleteRole, setModel };
 }
 
@@ -201,34 +186,14 @@ export function useChat(projectId: string) {
   return { messages, addMessage, patchMessage, sessions, setSession, clear };
 }
 
-/**
- * 공통 메모리(글 한 덩어리). 화면에서는 읽기만 하고, 고치는 것은 턴마다 학습(memory-turn.ts, Haiku)뿐이다.
- * 동기화는 memory-sync.ts가 이 데이터를 기준으로 백그라운드에서 처리한다.
- */
-export function useMemories() {
-  const [stored] = useStoredState<unknown>("memories", null);
-  const memory = useMemo(() => normalizeMemory(stored) ?? EMPTY_MEMORY, [stored]);
-  return { memory };
-}
-
 /** 학습 항목을 공통 메모리에 반영 (훅 밖 — 턴마다 학습에서 사용). 저장 직전 Drive 최신본을 받아 그 위에 적용한다. 바뀐 항목 수 */
 export async function learnIntoStore(items: LearnedMemory[]): Promise<number> {
   const changed = await learnMemory(items);
   return changed;
 }
 
-// ── 이전 버전 데이터 정리 (앱 시작 시 한 번) ──
-
-/** 시연용 샘플 프로젝트와 그 대화 기록을 지우고, 다른 에이전트로 지정된 프로젝트를 Claude Code로 바꾼다 (legacy.ts). 메모리는 건드리지 않는다. */
-export async function cleanupLegacyData() {
+/** 저장된 세션 % 추정 비율을 불러온다 (앱 시작 시 한 번) */
+export async function initPctSamples() {
   await whenStorageReady();
   loadPctSamples();
-  migrateMemoryStorage();
-  const result = migrateProjects(getStored<Project[]>("projects", EMPTY_PROJECTS));
-  if (!result.changed) return;
-  setStored("projects", result.projects);
-  for (const id of result.removedIds) {
-    removeStored(chatKey(id));
-    removeStored(sessionKey(id));
-  }
 }

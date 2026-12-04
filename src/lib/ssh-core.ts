@@ -152,7 +152,7 @@ const SSH_MESSAGES: Record<string, string> = {
   AUTH_FAILED: "로그인에 실패했습니다. 키 인증만 지원합니다 — 사용자 이름과 키 파일(또는 ssh-agent에 올린 키)을 확인하세요.",
   SSH_NOT_FOUND: "이 PC에서 ssh 프로그램을 찾지 못했습니다. OpenSSH 클라이언트를 설치하세요.",
   INVALID_HOST: "접속 정보가 올바르지 않습니다.",
-  HOST_NOT_FOUND: "저장된 접속 정보를 찾을 수 없습니다. 설정의 원격 접속에서 다시 등록하세요.",
+  HOST_NOT_FOUND: "저장된 접속 정보를 찾을 수 없습니다. 대시보드의 원격 접속에서 다시 등록하세요.",
   TIMEOUT: "원격 PC가 시간 안에 응답하지 않았습니다.",
   CONNECTION_LOST: "원격 연결이 끊겼습니다. 다시 연결하세요.",
   CONNECTION_FAILED: "원격 PC에 연결하지 못했습니다.",

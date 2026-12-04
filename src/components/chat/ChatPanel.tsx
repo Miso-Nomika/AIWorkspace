@@ -26,8 +26,9 @@ import { getTeamChat, getTeamRoster, rememberModel, saveTeamChat, takeRunCost, u
 import { newId } from "@/lib/storage";
 import { learnFromTurn } from "@/lib/memory-turn";
 import { enabledSkillsOf } from "@/lib/skills-store";
-import { rolesFromRun, stripRoleTags, withRosterPrompt } from "@/lib/team-roster";
-import { stripPlanTags } from "@/lib/team-plan";
+import { enabledMcpOf } from "@/lib/mcp-store";
+import { imageGenOf } from "@/lib/image-gen-store";
+import { prependRoster, rolesFromRun, rosterForTurn, rosterPrompt } from "@/lib/team-roster";
 import { buildRelayPrompt, parseRelayResult } from "@/lib/team-relay";
 import { numberRoles, type TeamKnown, type TeamMember, type TeamSeed } from "@/lib/team-status";
 import { addRelayReply, addUserMessage, canWake, markRead, recentContext, recordTeamRun, setDraft } from "@/lib/team-thread";
@@ -292,6 +293,8 @@ export function ChatPanel({ project, backend, onPermissionModeChange, onAllowedT
           teamKnown: carry?.known,
           freshPrompt: carry?.freshPrompt,
           enabledSkills: enabledSkillsOf(project.id),
+          enabledMcp: enabledMcpOf(project.id),
+          imageGen: imageGenOf(project.id),
         },
         {
           onProgress: (p) => {
@@ -329,7 +332,7 @@ export function ChatPanel({ project, backend, onPermissionModeChange, onAllowedT
     saveTeamChat(project.id, addUserMessage(getTeamChat(project.id), role, newId(), typed, new Date().toISOString()));
     const guide = roster.find((r) => r.name === role || r.name === role.replace(/ \d+$/, ""))?.guide;
     const seeds: TeamSeed[] = wake && before?.toolUseId && before.agentId ? [{ id: before.toolUseId, role, title: "", agentId: before.agentId }] : [];
-    const prompt = buildRelayPrompt({ role, agentId: wake ? before?.agentId : undefined, guide, context: recentContext(before), message: typed });
+    const prompt = buildRelayPrompt({ role, agentId: wake ? before?.agentId : undefined, guide, context: wake ? "" : recentContext(before), message: typed });
     const fail = (content: string) =>
       saveTeamChat(project.id, addRelayReply(getTeamChat(project.id), role, { id: newId(), content, createdAt: new Date().toISOString(), status: "error" }));
     let current: AgentRun;
@@ -394,10 +397,8 @@ export function ChatPanel({ project, backend, onPermissionModeChange, onAllowedT
     const snap = progressRef.current;
     if (snap) {
       const done = frozenRef.current;
-      // 닫히지 않은 옛 역할 태그 앞부분이 걸려 있으면 그 앞에서 자른다 (태그가 두 말풍선에 걸쳐 새지 않게)
-      const open = stripRoleTags(snap.text) !== stripRoleTags(snap.text, true);
-      const cut = open ? Math.max(done.text, snap.text.lastIndexOf("<")) : snap.text.length;
-      const part = stripPlanTags(stripRoleTags(snap.text.slice(done.text, cut)));
+      const cut = snap.text.length;
+      const part = snap.text.slice(done.text, cut).trim();
       const own = snap.activity.filter((x) => !x.by);
       const acts = own.slice(done.act);
       if (part || acts.length) lastFrozenIdRef.current = addMessage({ role: "assistant", content: part, agent: project.agent, activity: acts.length ? acts : undefined });
@@ -470,14 +471,17 @@ export function ChatPanel({ project, backend, onPermissionModeChange, onAllowedT
     for (const [name, t] of Object.entries(threads)) {
       if (t.agentId && canWake(t, resumedFrom)) known[t.agentId] = { name, model: t.lastModel, toolUseId: t.toolUseId };
     }
+    // 명단은 세션 첫 턴·명단이 바뀐 턴·자동 요약 뒤 첫 턴에만 붙인다 (그 밖에는 이어 가는 세션이 이미 알고 있다)
+    const boundary = [...messages].reverse().find((m) => m.compactBoundary)?.id ?? "";
+    const rosterNote = rosterForTurn(project.id, roster, wakeIds, resumedFrom, boundary);
     let current: AgentRun;
     try {
       current = startRun(
-        withRosterPrompt(text, roster, wakeIds),
+        prependRoster(rosterNote, text),
         leadModel,
         sent.length ? sent.map(({ mediaType, data }) => ({ mediaType, data })) : undefined,
         undefined,
-        { known, freshPrompt: withRosterPrompt(text, roster) },
+        { known, freshPrompt: prependRoster(rosterPrompt(roster), text) },
       );
     } catch (error) {
       addMessage({ role: "assistant", content: errorMessage(error), agent: project.agent, error: true });
@@ -497,11 +501,10 @@ export function ChatPanel({ project, backend, onPermissionModeChange, onAllowedT
       setLastTeam({ members: result.team, activity: result.activity.filter((a) => a.by), leadModel: result.stats?.model, auto: result.auto });
       if (result.sessionId) setSession(project.agent, result.sessionId);
       // 실행 중 보낸 메시지 앞에서 이미 저장한 앞부분은 빼고 나머지만 이 답에 남긴다.
-      // 공통 메모리는 에이전트가 파일을 직접 고치고, 실행이 끝나면 앱이 그 파일을 읽어 저장한다 (backend/local.ts)
+      // 공통 메모리는 답이 끝날 때마다 Haiku가 따로 학습한다 (memory-turn.ts). 채팅 에이전트는 읽기만 한다
       const head = frozenRef.current.text;
       const rest = head > 0 && result.text.length >= head ? result.text.slice(head) : result.text;
-      // 옛 역할 태그와 계획 태그는 화면에서만 숨긴다 (팀 명단은 실제로 부른 팀원에서 채운다)
-      const visibleText = stripPlanTags(stripRoleTags(rest));
+      const visibleText = rest.trim();
       const notes = [...result.notes];
       if (autoCountRef.current > 0) notes.push(`권한 요청 ${autoCountRef.current}건을 자동 승인했습니다.`);
       rememberModel(result.stats?.model);
@@ -563,6 +566,25 @@ export function ChatPanel({ project, backend, onPermissionModeChange, onAllowedT
     submitRef.current = submit;
   });
 
+  // 다른 화면(지침 칸 "AI에게 맡기기")이 맡긴 글을 총괄에게 사용자 메시지로 보낸다. 실행 중이면 "작업 중 추가 입력"으로 붙는다
+  const { chatRequest, clearChatRequest } = useTeam();
+  const deliverRef = useRef((text: string) => {
+    void text;
+  });
+  useEffect(() => {
+    deliverRef.current = (text: string) => {
+      setTarget(null);
+      if (blockedReason) setInput(text);
+      else if (runRef.current) void sendWhileRunning(text, runRef.current);
+      else void submitRef.current(text);
+    };
+  });
+  useEffect(() => {
+    if (!chatRequest) return;
+    clearChatRequest();
+    deliverRef.current(chatRequest);
+  }, [chatRequest, clearChatRequest]);
+
   return (
     <div ref={bind} className="flex h-full min-h-0 flex-col">
       <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto p-4" data-testid="chat-scroll">
@@ -605,7 +627,7 @@ export function ChatPanel({ project, backend, onPermissionModeChange, onAllowedT
                   <Loader2 className="size-3 animate-spin" aria-hidden />
                   {pending.length ? `${agentName}가 응답을 기다립니다` : `${agentName} 작업 중…`}
                 </div>
-                {progress.text.length > frozen.text && <Markdown text={stripPlanTags(stripRoleTags(progress.text.slice(frozen.text), true), true)} />}
+                {progress.text.length > frozen.text && <Markdown text={progress.text.slice(frozen.text).trim()} />}
               </div>
             </div>
           )}
@@ -827,7 +849,7 @@ interface BubbleProps {
 const MessageBubble = memo(function MessageBubble({ message: m, onOpenThread }: BubbleProps) {
   const isUser = m.role === "user";
   const { content } = m;
-  const parsed = useMemo(() => ({ text: content && !isUser ? stripPlanTags(content) : "" }), [content, isUser]);
+  const parsed = useMemo(() => ({ text: content && !isUser ? content.trim() : "" }), [content, isUser]);
   // 이번 응답에서 작업현황.md를 고쳤으면 표시한다
   const docs = isUser ? [] : docUpdates(m.activity);
   const statsText = isUser ? "" : formatRunStats(m.stats);

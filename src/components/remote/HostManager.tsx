@@ -26,7 +26,7 @@ interface Form {
 
 const EMPTY_FORM: Form = { id: null, label: "", host: "", user: "", port: "", identityFile: "" };
 
-/** 설정의 "원격 접속": SSH로 접속할 다른 PC를 등록하고 연결을 시험한다. 새 프로젝트 화면의 "접속 관리"에서도 쓴다 */
+/** 대시보드의 "원격 접속": SSH로 접속할 다른 PC를 등록하고 연결을 시험한다. 새 프로젝트 화면의 "접속 관리"에서도 쓴다 */
 export function HostManager({ onChanged }: { onChanged?: () => void }) {
   const { hosts, saveHost, removeHost } = useSshHosts();
   const { projects } = useProjects();

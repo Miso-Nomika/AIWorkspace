@@ -39,7 +39,7 @@ export interface TeamMember {
 const MAX_FILES = 20;
 /** 아직 일하는 중(끝나지 않은) 상태 */
 const isRunning = (state: TeamState) => state === "working" || state === "waking" || state === "waiting";
-const DOC_FILES = /(^|[\\/])(작업현황|TODO|기능명세서)\.md$/i;
+const DOC_FILES = /(^|[\\/])(작업현황)\.md$/i;
 
 /** 도구 호출 → 사용자가 이해할 수 있는 한 줄. 내부 라벨(검색·명령 실행)은 쓰지 않는다 */
 export function friendlyActivity(name: string, input: Record<string, unknown> = {}): string {
@@ -67,7 +67,6 @@ export function friendlyActivity(name: string, input: Record<string, unknown> = 
     case "WebFetch":
       return "자료 찾아보는 중";
     case "Agent":
-    case "Task":
       return "팀에 일 나눠 주는 중";
     case "SendMessage":
       return "팀원에게 전달하는 중";
@@ -206,12 +205,12 @@ export function createTeamTracker(seeds: TeamSeed[] = [], root = "", known: Reco
     toolUse(use: TeamToolUse): void {
       const parent = byParent(use.parent);
       if (use.name === "TaskStop" && !parent) {
-        // 총괄이 팀원을 직접 세웠다 (task_id 또는 옛 이름 shell_id가 팀원 id·이름)
-        const target = byRef(use.input.task_id ?? use.input.shell_id);
+        // 총괄이 팀원을 직접 세웠다 (task_id가 팀원 id·이름)
+        const target = byRef(use.input.task_id);
         if (target && isRunning(target.state)) stop(target);
         return;
       }
-      if (use.name === "Agent" || use.name === "Task") {
+      if (use.name === "Agent") {
         if (parent) return; // 서브의 서브는 막혀 있다 — 들어와도 무시
         const call = parseAgentCall(use.input);
         latest.set(use.id, use.id);

@@ -12,7 +12,7 @@ function memorySections(memory: Memory): string {
 }
 
 const HEADER =
-  "# 공통 메모리\n\n아래는 사용자가 모든 프로젝트에서 유지하길 원하는 취향과 피드백입니다. 프로젝트 파일이나 사용자의 현재 지시와 충돌하면 현재 지시를 따릅니다.";
+  "# 공통 메모리\n\n아래는 사용자가 모든 프로젝트에서 유지하길 원하는 취향과 피드백입니다.";
 
 /** 프로젝트 표준 문서 규칙 (AIWorkspace가 프로젝트 폴더에 작업현황.md를 만들어 둔다) */
 export const PROJECT_DOCS_RULES =
@@ -22,18 +22,12 @@ export const PROJECT_DOCS_RULES =
 export const AGENT_ROLES_RULES =
   "## 총괄과 팀\n\n당신은 총괄입니다. 여러 파일을 읽어야 하거나 동시에 돌릴 수 있는 일은 팀원에게 맡깁니다. 서로 다른 파일의 일은 한 메시지에서 동시에 맡기고, 같은 파일을 두 팀원에게 동시에 맡기지 않습니다. 팀원 호출의 description은 `역할 이름: 할 일`로 쓰고, 프롬프트에는 목표·파일과 범위·완료 기준·돌릴 테스트를 담습니다(작업현황.md 항목이면 그 완료 기준을 그대로 씁니다). 다시 지시나 이어지는 작업은 SendMessage로 같은 팀원에게 보내고, 별개의 일은 새로 부릅니다. 팀원이 끝나면 함께 오는 검사 결과를 보고 빠진 부분은 다시 지시한 뒤 작업현황.md를 갱신하고 결과를 보고합니다.";
 
-export interface MemoryPromptOptions {
-  /** 공통 메모리 목록을 본문에 넣을지. 전역 CLAUDE.md(~/.claude)에 같은 목록이 들어가 Claude가 그 파일을 읽을 때는 false로 두어 두 번 들어가지 않게 한다 */
-  includeSections?: boolean;
-}
-
 /**
  * AIWorkspace에서 실행하는 프로젝트 에이전트용. 두 층을 담는다 —
  * ① 공통 메모리(취향·피드백, 읽기만 한다) ② 앱 작업 규칙(문서·역할 분담). 프로젝트의 CLAUDE.md와 Claude Code 자체 메모리는 Claude가 직접 읽는다.
  */
-export function buildMemoryPrompt(memory: Memory, options: MemoryPromptOptions = {}): string {
-  const common = options.includeSections === false ? "(공통 메모리는 사용자 전역 CLAUDE.md(~/.claude/CLAUDE.md)의 AIWorkspace 관리 영역에 있습니다.)" : memorySections(memory);
-  return `${HEADER}\n\n${common}\n\n${PROJECT_DOCS_RULES}\n\n${AGENT_ROLES_RULES}\n`;
+export function buildMemoryPrompt(memory: Memory): string {
+  return `${HEADER}\n\n${memorySections(memory)}\n\n${PROJECT_DOCS_RULES}\n\n${AGENT_ROLES_RULES}\n`;
 }
 
 /** 지침 목록의 "앱 지침" 본문 — 모든 사용자에게 같은 앱 고정 규칙만 (공통 메모리 제외) */
@@ -57,12 +51,12 @@ export interface ChatMemoryPromptOptions {
 export function buildChatMemoryPrompt(memory: Memory, options: ChatMemoryPromptOptions = {}): string {
   const now = options.now ?? new Date();
   const timeZone = options.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone ?? "UTC";
-  const date = new Intl.DateTimeFormat("ko-KR", { timeZone, year: "numeric", month: "2-digit", day: "2-digit", weekday: "long", hour: "2-digit", minute: "2-digit", hour12: false }).format(now);
+  const date = new Intl.DateTimeFormat("ko-KR", { timeZone, year: "numeric", month: "2-digit", day: "2-digit", weekday: "long" }).format(now);
   const web = options.web ?? true;
   const intro = [
     "# 일반 채팅 (AIWorkspace)",
     "",
-    "사용자와 나누는 일반 대화입니다. 질문에는 사용자의 언어로 바로 답하세요. 파일 편집이나 명령 실행 같은 작업 도구는 없습니다.",
+    "사용자와 나누는 일반 대화입니다.",
     `오늘은 ${date}입니다 (시간대 ${timeZone}).`,
     ...(web
       ? [
@@ -73,11 +67,6 @@ export function buildChatMemoryPrompt(memory: Memory, options: ChatMemoryPromptO
       : ["웹 검색이 꺼져 있습니다. 최신 정보가 필요한 질문은 확인할 수 없다고 말하고, 아는 범위 안에서만 답하세요."]),
   ].join("\n");
   return `${intro}\n\n${HEADER}\n\n${memorySections(memory)}\n`;
-}
-
-/** 전역 CLI 설정 파일용 (공통 메모리 본문만) */
-export function buildGlobalMemoryPrompt(memory: Memory): string {
-  return `${HEADER}\n\n${memorySections(memory)}\n`;
 }
 
 /** 학습 결과 (공통 메모리에 반영, Drive 동기화) */
@@ -108,7 +97,7 @@ export function extractLearned(text: string, limit = 3): { text: string; learned
     const attrs = parseAttrs(source);
     const op = (attrs.op ?? "").trim();
     const from = (attrs.from ?? "").trim();
-    // 옛 응답에 남은 scope는 무시(공통으로 처리)하고 promote는 버린다 — 프로젝트 묶음은 더 이상 없다
+    // 모르는 op(옛 promote 등)는 버린다. scope 같은 다른 속성은 읽지 않는다
     if ((op === "add" || op === "replace" || op === "remove") && content.trim()) {
       learned.push({ op, ...(op === "replace" && from ? { from } : {}), content: content.trim() });
     }
@@ -127,8 +116,13 @@ const TURN_USER_MAX = 4_000;
 
 /** 학습할 가치가 있는 턴인지: 사용자 메시지가 비어 있으면 호출하지 않는다 */
 export function shouldLearnTurn(userText: string): boolean {
-  return userText.trim().length > 0;
+  const text = userText.trim();
+  if (!text) return false;
+  // 아주 짧은 지시(공백 제외 10자 이하)에 평가·피드백 단어가 없으면 배울 것이 없다
+  return text.replace(/\s+/g, "").length > 10 || FEEDBACK_WORDS.test(text);
 }
+
+const FEEDBACK_WORDS = /좋|별로|싫|낫|말고|하지\s*마|왜|아니|틀|잘못|그만|훌륭|최고|최악|마음에|맘에|굿|good|bad/i;
 
 /**
  * 방금 끝난 턴의 사용자 메시지(userText)에서 어느 프로젝트에나 통하는 평가 피드백을 골라 달라는 프롬프트.
@@ -138,36 +132,19 @@ export function buildTurnLearnPrompt(userText: string, previousAnswer: string, m
   const user = userText.trim();
   const answer = previousAnswer.trim();
   return [
-    "Below are the user's latest message(s) to an AI assistant, the assistant's previous answer (context only, trimmed), and the saved common memory.",
-    "The common memory holds the user's feedback on results that applies to any project.",
-    "Find feedback in the user's message that evaluates results (good, bad, dislike, 'this way is better') AND would apply to any project.",
+    "사용자 메시지에 어느 프로젝트에나 통하는 결과물에 대한 평가나 취향이 있으면 공통 메모리에 넣을 짧은 한 줄로 적습니다. 특정 작업 지시, 특정 프로젝트에 묶인 말, 비밀 정보는 넣지 않습니다.",
+    "저장된 줄과 뜻이 겹치면 replace로 합치고, 지워 달라는 요청이면 remove를 씁니다. 없으면 아무것도 출력하지 않습니다.",
+    `<${LEARN_TAG} op="add">한 줄</${LEARN_TAG}>`,
+    `<${LEARN_TAG} op="replace" from="저장된 줄 그대로">합친 한 줄</${LEARN_TAG}>`,
+    `<${LEARN_TAG} op="remove">저장된 줄 그대로</${LEARN_TAG}>`,
     "",
-    "Exclude all of these:",
-    "- work instructions and procedures, and one-off requests;",
-    "- requests to change a particular feature, screen, input field, button or file;",
-    "- anything tied to one project, platform, product, document type or file format;",
-    "- secrets (passwords, API keys, tokens, personal information);",
-    "- anything the app rules below already cover: skip anything that restates or contradicts them.",
+    "## 저장된 공통 메모리",
+    memory.trim() || "(없음)",
     "",
-    "Rules:",
-    "- If a saved line has a similar meaning, MERGE: output a replace tag whose `from` is that saved line copied exactly, with one rewritten Korean line that keeps every concrete point of both. Otherwise output an add tag with one short Korean line (keep proper nouns and file names as they are).",
-    "- If the user explicitly asks to forget or delete something in the common memory, output a remove tag whose content is that saved line copied exactly.",
-    `- At most ${TURN_LEARN_LIMIT} tags.`,
-    "- Output only the tag lines below, nothing else. If nothing applies, output nothing.",
-    `<${LEARN_TAG} op="add">one short Korean line</${LEARN_TAG}>`,
-    `<${LEARN_TAG} op="replace" from="saved line to change">rewritten Korean line</${LEARN_TAG}>`,
-    `<${LEARN_TAG} op="remove">saved line to delete</${LEARN_TAG}>`,
+    "## 직전 답변 (참고)",
+    answer ? (answer.length > TURN_ANSWER_MAX ? `…${answer.slice(-TURN_ANSWER_MAX)}` : answer) : "(없음)",
     "",
-    "## App rules (reference only)",
-    appRulesText().trim(),
-    "",
-    "## Saved common memory",
-    memory.trim() || "(none)",
-    "",
-    "## Previous assistant answer (context only)",
-    answer ? (answer.length > TURN_ANSWER_MAX ? `…${answer.slice(-TURN_ANSWER_MAX)}` : answer) : "(none)",
-    "",
-    "## User message",
+    "## 사용자 메시지",
     user.length > TURN_USER_MAX ? `${user.slice(0, TURN_USER_MAX)}…` : user,
   ].join("\n");
 }

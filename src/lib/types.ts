@@ -7,13 +7,11 @@ export type AgentId = "claude-code";
 /**
  * 에이전트 권한 (Claude Code permission mode와 같음)
  * - default: 터미널 기본 — 파일 수정·명령 실행 전에 AIWorkspace가 승인을 묻는다
- * - acceptEdits: 파일 수정은 자동 허용, 명령 실행은 승인 요청
- * - plan: 읽기·계획만
  * - auto: 자동 승인 — 권한 요청에 AIWorkspace가 대신 '허용'으로 답한다 (CLI는 acceptEdits로 실행).
  *         CLI의 권한 확인 자체를 끄는 bypassPermissions와 달리 CLI의 거부 규칙은 그대로 적용되고,
  *         질문(AskUserQuestion)·계획 승인(ExitPlanMode)은 계속 사용자에게 묻는다.
  */
-export type PermissionMode = "default" | "acceptEdits" | "plan" | "auto";
+export type PermissionMode = "default" | "auto";
 
 /** 총괄(메인) 모델 — Claude Code --model 별칭. 팀을 짜고 작업현황.md를 관리한다 */
 export type LeadModel = "sonnet" | "opus" | "fable";
@@ -73,7 +71,7 @@ export interface ProjectLocation {
   deviceName?: string;
   /** 로컬이면 이 PC의 경로, 원격(SSH)이면 원격 PC의 절대 경로 */
   path: string;
-  /** SSH로 접속하는 원격 폴더인 경우 접속 정보의 id (설정의 "원격 접속"에 저장된 접속). 이때 deviceId는 이 앱이 있는 PC다 */
+  /** SSH로 접속하는 원격 폴더인 경우 접속 정보의 id (대시보드의 "원격 접속"에 저장된 접속). 이때 deviceId는 이 앱이 있는 PC다 */
   remote?: { hostId: string };
 }
 
@@ -83,14 +81,11 @@ export interface Project {
   description: string;
   agent: AgentId;
   createdAt: string; // ISO
-  location?: ProjectLocation; // 없으면 폴더 미연결 (이전 버전의 시연용 프로젝트)
+  location?: ProjectLocation; // 없으면 폴더 미연결
   permissionMode?: PermissionMode; // 기본 default (터미널과 같음)
   /** "항상 허용"한 규칙 (예: "Bash(npm run build *)") — 다음 실행부터 묻지 않음 */
   allowedTools?: string[];
   leadModel?: LeadModel; // 총괄 모델, 기본 opus
-  /** 팀원 역할별 모델 — 없으면 둘 다 sonnet */
-  /** 예전 데이터용(개발·테스트 모델) — 팀 명단 역할의 model로 옮겨진 뒤 지워진다. 새로 쓰지 않는다 */
-  memberModels?: { dev?: "sonnet" | "opus"; test?: "sonnet" | "opus" };
 }
 
 export interface FileNode {
@@ -122,9 +117,6 @@ export interface ChatMessage {
 /** 공통(개인) 메모리: 분류 없는 글 한 덩어리(줄 목록). AI가 전담해 관리하고 모든 PC가 Google Drive로 동기화한다 (나중에 쓴 쪽이 이김). */
 export interface Memory {
   text: string;
-  /** 옛 프로젝트 이름별 전용 규칙(줄 목록) — 더 이상 새로 쓰지 않는다(프로젝트 지식은 Claude Code 자체 메모리가 맡는다). 옛 데이터 호환용으로만 남겨 둔다 */
-  projects: Record<string, string>;
   updatedAt: string; // ISO — 동기화 병합 기준 (비었으면 한 번도 쓰지 않은 것)
   updatedBy: string; // 마지막으로 수정한 기기 ID
-  schema?: number; // 저장 형식 번호 (없으면 옛 형식). 앱이 아는 번호보다 크면 덮어쓰지 않는다
 }
